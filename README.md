@@ -40,7 +40,7 @@ contracts, which the build proves for every input:
 every `p` and `Δ`. The build also runs the hash specs on published examples, and
 proves that SHA-512's constants are the roots of primes that the standard says
 they are, so the specs themselves are checked. No contract says anything about secrecy or timing. All other
-functional claims rest on the 578 tests.
+functional claims rest on the 583 tests.
 
 This started as a Rust crate. That crate's OPRF was not oblivious: it sent
 `SHA512(password)`. Its login also accepted anyone without a password
