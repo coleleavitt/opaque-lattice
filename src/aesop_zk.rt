@@ -1,0 +1,116 @@
+//! QuickSilver over F_2 (Yang et al., eprint 2021/076): a proof that wires
+//! authenticated by COTs satisfy a circuit. AESOP's server proves its key
+//! schedule with it, and the opening of the commitment to its key (sections
+//! 6.2 and 6.3 of eprint 2026/3223).
+//!
+//! The prover holds a bit `w` and its tag `m`, the verifier a key `k` with
+//! `m = k ^ w * delta`. For an AND gate, `k_a k_b + k_c delta` equals
+//! `m_a m_b + (w_a m_b + w_b m_a + m_c) delta` if and only if `w_c = w_a w_b`.
+//! The prover sends both coefficients, summed over all gates with powers of a
+//! challenge, under a one-time mask from 128 further COTs. The challenge is a
+//! hash of the transcript.
+
+use crate::aesop_circuit::Circuit;
+use crate::aesop_cot::mask;
+use crate::gf128;
+use crate::zeroize::wipe;
+
+/// COTs for the mask.
+pub const MASK_COTS: usize = 128;
+
+#[derive(Clone, Copy, Default)]
+pub struct Value {
+    pub bit: u8,
+    pub tag: u128,
+}
+
+impl Value {
+    pub const ZERO: Value = Value { bit: 0, tag: 0 };
+}
+
+pub struct Prover<'a> {
+    /// The unused COTs.
+    bits: &'a [u8],
+    tags: &'a [u128],
+    next: usize,
+    /// What the prover sends: one bit for each input and AND gate.
+    pub corrections: Vec<u8>,
+    gates: Vec<[u128; 2]>,
+}
+
+impl<'a> Prover<'a> {
+    pub fn new(bits: &'a [u8], tags: &'a [u128]) -> Prover<'a> {
+        Prover { bits, tags, next: 0, corrections: Vec::new(), gates: Vec::new() }
+    }
+
+    pub fn commit(&mut self, bit: u8) -> Value {
+        let i = self.next;
+        self.next += 1;
+        self.corrections.push(bit ^ self.bits[i]);
+        Value { bit, tag: self.tags[i] }
+    }
+
+    /// The two coefficients for challenge `chi`.
+    pub fn finish(mut self, chi: u128) -> [u128; 2] {
+        let i = self.next;
+        let masks: Vec<u128> = self.bits[i..i + MASK_COTS].iter().map(|b| *b as u128).collect();
+        let mut sum = [0u128; 2];
+        for g in &self.gates {
+            sum[0] = gf128::mul(sum[0], chi) ^ g[0];
+            sum[1] = gf128::mul(sum[1], chi) ^ g[1];
+        }
+        for g in self.gates.iter_mut() {
+            wipe(g);
+        }
+        [sum[0] ^ gf128::pack(&self.tags[i..i + MASK_COTS]), sum[1] ^ gf128::pack(&masks)]
+    }
+}
+
+impl<'a> Circuit for Prover<'a> {
+    type Wire = Value;
+    fn xor(&mut self, a: Value, b: Value) -> Value { Value { bit: a.bit ^ b.bit, tag: a.tag ^ b.tag } }
+    fn not(&mut self, a: Value) -> Value { Value { bit: a.bit ^ 1, tag: a.tag } }
+    fn and(&mut self, a: Value, b: Value) -> Value {
+        let c = self.commit(a.bit & b.bit);
+        self.gates.push([gf128::mul(a.tag, b.tag), b.tag & mask(a.bit as u128) ^ a.tag & mask(b.bit as u128) ^ c.tag]);
+        c
+    }
+}
+
+pub struct Verifier<'a> {
+    keys: &'a [u128],
+    corrections: &'a [u8],
+    next: usize,
+    delta: u128,
+    chi: u128,
+    sum: u128,
+}
+
+impl<'a> Verifier<'a> {
+    pub fn new(keys: &'a [u128], corrections: &'a [u8], delta: u128, chi: u128) -> Verifier<'a> {
+        Verifier { keys, corrections, next: 0, delta, chi, sum: 0 }
+    }
+
+    /// The key of the prover's next committed bit.
+    pub fn commit(&mut self) -> u128 {
+        let i = self.next;
+        self.next += 1;
+        self.keys[i] ^ self.delta & mask(self.corrections[i] as u128)
+    }
+
+    pub fn finish(self, proof: &[u128; 2]) -> bool {
+        let i = self.next;
+        self.sum ^ gf128::pack(&self.keys[i..i + MASK_COTS]) == proof[0] ^ gf128::mul(proof[1], self.delta)
+    }
+}
+
+impl<'a> Circuit for Verifier<'a> {
+    type Wire = u128;
+    fn xor(&mut self, a: u128, b: u128) -> u128 { a ^ b }
+    fn not(&mut self, a: u128) -> u128 { a ^ self.delta }
+    fn and(&mut self, a: u128, b: u128) -> u128 {
+        let c = self.commit();
+        self.sum = gf128::mul(self.sum, self.chi) ^ gf128::mul(a, b) ^ gf128::mul(c, self.delta);
+        c
+    }
+}

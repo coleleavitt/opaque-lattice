@@ -24,7 +24,7 @@ indexes panic instead of needing proofs. Any file can opt out with
 The proved build gets a verdict for the whole crate. For Rust-dialect code, that means Rattle proved
 there is no undefined behaviour (memory safety, no out-of-bounds access, no
 overflow UB). A dialect program can still panic, and no functional property
-is proved. The functional claims rest on the 298 tests.
+is proved. The functional claims rest on the 554 tests.
 
 This started as a Rust crate. That crate's OPRF was not oblivious: it sent
 `SHA512(password)`. Its login also accepted anyone without a password
@@ -45,9 +45,12 @@ that are **not** in this repository; see `research/README.md`.
 | `aes`, `gc` | AES-256; a garbled AES-256 circuit (free-XOR, half-gates, Boyar-Peralta S-box) | FIPS 197, `aes` |
 | `gc_oprf` | **The protocol's OPRF** | the PRF in the clear |
 | `legendre_oprf`, `fp25519`, `ggm`, `softspoken`, `vole_plus`, `quicksilver` | The 2Hash Legendre OPRF (EUROCRYPT 2025), secure against a malicious server too: field arithmetic mod 2^255−19, OT extension with the KOS check, punctured PRFs, small-set VOLE, VOLE+, a Quicksilver proof | the authors' Python and C++, the PRF in the clear |
+| `aesop`, `aesop_ot`, `aesop_cot`, `aesop_prep`, `aesop_garble`, `aesop_zk`, `aesop_circuit`, `kpke`, `gf128`, `sha256`, `shake_block` | AESOP (eprint 2026/3223): authenticated garbling of AES, actively secure, NIST assumptions only; plus its VOPRF variant | the authors' base-OT fixtures (emp-ot), the PRF in the clear |
+| `ristretto`, `scalar25519`, `dh_oprf` | ristretto255 (RFC 9496) and OPRF(ristretto255, SHA-512) (RFC 9497) | every RFC 9496 and RFC 9497 A.1.1 vector |
+| `cascade` | **The cascade OPRF** (experimental): 2HashDH feeding AESOP | the PRF in the clear |
 | `pool` | Pool, an LWR OPRF (CCS 2025), semi-honest only | the PRF in the clear |
 | `ksf`, `envelope`, `opaque` | Argon2id stretching, RFC 9807 envelope, registration and login | tests |
-| `opaque_legendre` | The same protocol with the Legendre OPRF | tests |
+| `opaque_legendre`, `opaque_cascade` | The same protocol with the Legendre or the cascade OPRF | tests |
 | `wire` | Byte encoding of every protocol message: type tag, length checks, no trailing bytes | tests |
 | `zeroize` | Wiping of secrets, and `Secret<N>` that wipes itself on drop | memory scans (see below) |
 | `ct` | Timing tests in the style of dudect (Welch's t-test): `rattle-run --release . -- ct [filter]` | |
@@ -131,7 +134,7 @@ needed.
   semi-honest, and a client cheating there could recover the key. This one
   adds the KOS consistency check.
 - Cost: nine messages, server first, 981,736 bytes in all (msgs 1–5,
-  975 kB, do not depend on the password). About 0.5 s for both parties at
+  975 kB, do not depend on the password). About 0.34 s for both parties at
   -O3. The paper reports 748 KB and 185 ms; the difference is ML-KEM-768
   base OTs against their Kyber-512, and a slower PRG.
 - Assumption: the Legendre PRF with a public prime. It is younger than
@@ -143,9 +146,78 @@ needed.
 and AKE. The digests of OPRF messages 1–6 and 7–9 are bound into the AKE
 transcript.
 
-None of these constructions is new research. Pool and the Legendre OPRF
-are from 2025; garbled-circuit OPRFs are folklore. What this port adds is a working post-quantum aPAKE that
-is secure against malicious clients. The Rust crate did not have one.
+### AESOP (`aesop`)
+
+Cui, Guo, Wang, Yang, Yang, Yu and Zhang, "AESOP: Post-Quantum Oblivious
+PRFs from NIST Assumptions" ([eprint 2026/3223](https://eprint.iacr.org/2026/3223),
+December 2026). Authenticated garbling of AES with SoftSpokenOT
+correlations, leaky ANDs with bucketing, a QuickSilver proof and an actively
+secure two-message base OT from K-PKE. **Secure against a malicious client
+and a malicious server**, from AES, SHA-3/SHA-256 and ML-KEM's lattice
+problem only.
+
+- 774,049 bytes in 12 messages, client first (the paper: 774.7 KB). Messages
+  1–8 do not depend on the input; after them 2,740 bytes and a few
+  milliseconds remain. About 200 ms for both parties here.
+- The predicate-garbling attack now fails: a tampered garbled row is
+  caught exactly when a random mask bit is 1, so the client aborts with
+  probability 1/2 whatever its input, and it never accepted a wrong output.
+- The base OT matches the authors' emp-ot fixtures byte for byte. No full
+  AESOP OPRF by the authors was found to compare against.
+- `aesop_prep::Params` chooses AES-128 (the paper, NIST category 1) or
+  AES-256, the statistical security (the paper's 2^-40, or more), and
+  batching. The plain API uses the paper's parameters.
+- This is an independent implementation of their protocol, with SHAKE in
+  place of fixed-key AES as the random oracle; the 12-message schedule is
+  ours and has no proof.
+
+### The cascade OPRF (`cascade`), experimental
+
+Our composition, from a red-team review of a parallel combiner, building on
+Faller, Fischlin, Hardt and Hesse, "Combining Oblivious Pseudorandom
+Functions" ([eprint 2025/1084](https://eprint.iacr.org/2025/1084)):
+
+`D = 2HashDH_kd(pw)` (RFC 9497, ristretto255), then
+`F(pw) = SHA-512(label, pw, D, AESOP_ka(D))`.
+
+| | AESOP alone | Cascade |
+|---|---|---|
+| Password privacy against anyone but the real server | AESOP private | AESOP private **or** discrete log hard |
+| Server-key security against a malicious client | AESOP secure | AESOP **or** one-more DH secure |
+| Cost | AESOP's | **+84 B**, same 12 messages |
+
+AESOP's input is `D`, not the password. If AESOP's privacy fails, through a
+bug or recorded traffic plus a later break of ML-KEM, the attacker learns `D`,
+which is useless without the server's DH key. Sessions become linkable
+through `D`, which is why this is not a UC OPRF (Faller et al.'s objection to
+sequential combiners), but in an aPAKE the username links them anyway.
+
+What it is not: a new primitive, or proved. It is a composition of two
+published OPRFs whose security argument above is informal; a strong-aPAKE
+proof is open. The DH stage is classical and not verifiable (RFC 9497 mode
+0): a server that answers it wrongly only makes the login fail. Against a
+quantum attacker it is as strong as AESOP, no stronger.
+
+The cascade runs AESOP with AES-256 (about 128 bits of key strength
+against Grover) and 2^-40 statistical security, and its server refuses any
+other parameters, so a client can neither weaken them nor crash it:
+
+| AESOP parameters | Bytes | Both parties, -O3 |
+|---|---|---|
+| AES-128, 2^-40 (the paper) | 774 KB | ~195 ms |
+| **AES-256, 2^-40 (the cascade)** | **991,424 B** | **267 ms** |
+| AES-128, 2^-64 | 1,126 KB | 276 ms |
+| AES-256, 2^-64 | 1,484 KB | 388 ms |
+
+The tests check that each key is load-bearing, that a wrong DH answer gives a
+wrong output, that weaker parameters are refused, and registration and login
+through `opaque_cascade`.
+
+Pool, the Legendre OPRF and AESOP are published constructions (2025–2026);
+garbled-circuit OPRFs are folklore. The cascade is our composition of two of
+them and is unproved. What this port adds is a working post-quantum aPAKE secure
+against malicious clients and, with the Legendre or cascade suites,
+malicious servers. The Rust crate had neither.
 
 ## The protocol, and attack A9
 
@@ -180,7 +252,7 @@ derivation makes that test fail.
 
 Measured at -O3, one thread: a full login with the `owasp_baseline` Argon2id
 profile, which the client runs twice (before and after the OPRF), takes
-117 ms for client and server together. KE1 is 816 kB, KE2 999 kB,
+96 ms for client and server together. KE1 is 816 kB, KE2 999 kB,
 KE3 65 B, as encoded by `wire`.
 
 ## Not carried over from the Rust crate
@@ -212,8 +284,10 @@ exceeded dudect's |t| > 4.5. A
   choice bit. The client key's matrix seed comes from the public envelope
   nonce, so its variable-time rejection sampling depends on nothing secret.
 - **Wiping:** secrets are wiped after use, and key and state types wipe
-  themselves when dropped. Memory dumps searched for known secrets after
-  each call show HMAC, HKDF, Argon2id and ML-KEM key generation clean, and
+  themselves when dropped. The Keccak sponge wipes its state on drop; the
+  permutation's working values are local variables and are not wiped.
+  Memory dumps searched for known secrets after each call, taken before the
+  permutation was unrolled, showed HMAC, HKDF, Argon2id and ML-KEM key generation clean, and
   encapsulation and decapsulation leaving only the returned shared secret.
 
 A pass is evidence for one machine and those inputs, not a proof. Rattle

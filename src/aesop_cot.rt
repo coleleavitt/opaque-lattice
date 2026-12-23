@@ -1,0 +1,564 @@
+//! Correlated OT under both parties' global keys: AESOP's version of SoftSpokenOT
+//! (section 5.2 and Fig. 13 of eprint 2026/3223).
+//!
+//! A COT instance under `delta` rests on 16 binary trees of depth 8. The party
+//! without `delta` knows all 256 leaves of each tree; the party with `delta`
+//! knows all but the leaf at `delta`'s matching byte. `extend` turns the leaves
+//! into bits `u` with tags `m`, and `extend_check` into keys `k`, such that
+//! `m = k ^ u * delta`. `extend` sends 15 correction bits for each COT.
+//!
+//! The first instance gets its trees from 64 base OTs, the second from 128 COTs
+//! of the first. Checks: a digest of all leaves (`Trees::check`), a random linear
+//! combination of all rows, and the least significant bit of each `delta`.
+//! What a cheating party can learn is a guess at parts of `delta`; a wrong
+//! guess aborts.
+//!
+//! Differences to Fig. 13:
+//! - 128 extra rows instead of 40, and the challenge is a hash of the
+//!   transcript. The check is then non-interactive, and guessing offline does
+//!   not help.
+//! - The matrix `A` is a product with random elements of GF(2^128), which is the
+//!   usual universal hash for this check.
+//! - One extension gives both the 128 COTs for the second instance and the
+//!   authenticated shares.
+
+use crate::aesop_ot::Table;
+use crate::keccak::Sponge;
+use crate::shake_block::{OUTPUT_WORDS, hash, wide};
+use crate::wire::{Reader, Writer};
+use crate::zeroize::wipe;
+use crate::{gf128, rng};
+
+pub const TREES: usize = 16;
+pub const DEPTH: usize = 8;
+pub const LEAVES: usize = 256;
+/// Rows that the consistency check uses up.
+pub const EXTRA: usize = 128;
+
+/// Domains of the hash calls.
+pub mod domain {
+    pub const TREE: u64 = 0x01_706f_7365_61;
+    pub const LEAF: u64 = 0x02_706f_7365_61;
+    pub const EXPAND: u64 = 0x03_706f_7365_61;
+    pub const DELTA_LSB: u64 = 0x04_706f_7365_61;
+    pub const OT_MASK: u64 = 0x05_706f_7365_61;
+    pub const LEAKY_AND: u64 = 0x06_706f_7365_61;
+    pub const GARBLE: u64 = 0x07_706f_7365_61;
+}
+
+/// The session id as hash input words.
+pub type Sid = [u64; 4];
+
+/// All ones if `bit` is 1, for `bit` 0 or 1.
+#[inline(always)]
+pub fn mask(bit: u128) -> u128 {
+    0u128.wrapping_sub(bit)
+}
+
+/// All ones if `a == b`, for values below 2^32.
+#[inline(always)]
+fn equal(a: usize, b: usize) -> u128 {
+    let d = (a ^ b) as u64;
+    mask((d.wrapping_sub(1) >> 63) as u128)
+}
+
+/// The bit of tree `i`'s part of `delta` that picks the child at `level`. The
+/// first level picks the half of the leaves, so it takes the highest bit.
+fn path_bit(delta: u128, tree: usize, level: usize) -> usize {
+    (delta >> (8 * tree + DEPTH - 1 - level) & 1) as usize
+}
+
+fn chunk(delta: u128, tree: usize) -> usize {
+    (delta >> (8 * tree) & 255) as usize
+}
+
+/// The leaves of all trees, `LEAVES` for each. For the holder of `delta` one
+/// leaf of each tree is meaningless.
+pub struct Trees {
+    seeds: Vec<u128>,
+    /// Which of the two COT instances these trees are for.
+    instance: u64,
+    ctr: u64,
+}
+
+impl Drop for Trees {
+    fn drop(&mut self) {
+        wipe(&mut self.seeds);
+    }
+}
+
+/// For each tree and level the XOR of the nodes that are left children, and of
+/// those that are right children.
+pub type LevelSums = [[[u128; 2]; DEPTH]; TREES];
+
+/// What proves that the leaves are consistent.
+#[derive(Clone)]
+pub struct TreeCheck {
+    pub sums: [[u8; 32]; TREES],
+    pub digest: [u8; 32],
+}
+
+impl TreeCheck {
+    pub fn write(&self, w: &mut Writer) {
+        for s in &self.sums {
+            w.bytes(s);
+        }
+        w.bytes(&self.digest);
+    }
+
+    pub fn read(r: &mut Reader) -> Option<TreeCheck> {
+        let mut sums = [[0u8; 32]; TREES];
+        for s in sums.iter_mut() {
+            *s = r.array()?;
+        }
+        Some(TreeCheck { sums, digest: r.array()? })
+    }
+}
+
+/// The children of all `nodes` of one level.
+fn children(sid: &Sid, instance: u64, tree: usize, level: usize, nodes: &[u128]) -> Vec<u128> {
+    let mut out = Vec::with_capacity(2 * nodes.len());
+    let place = instance << 32 | (tree as u64) << 16 | level as u64;
+    for x in nodes {
+        let s = hash(domain::TREE, sid, *x, &[place]);
+        out.push(wide(&s, 0));
+        out.push(wide(&s, 2));
+    }
+    out
+}
+
+/// The seed and the check value of each leaf.
+fn leaves(sid: &Sid, instance: u64, tree: usize, nodes: &[u128]) -> (Vec<u128>, Vec<[u128; 2]>) {
+    let place = instance << 32 | (tree as u64) << 16;
+    nodes
+        .iter()
+        .map(|x| {
+            let s = hash(domain::LEAF, sid, *x, &[place]);
+            (wide(&s, 0), [wide(&s, 2), wide(&s, 4)])
+        })
+        .unzip()
+}
+
+fn check_hasher(sid: &Sid, instance: u64) -> Sponge {
+    let mut h = Sponge::sha3_256();
+    h.absorb(b"aesop/tree-check/v1");
+    for w in sid {
+        h.absorb(&w.to_le_bytes());
+    }
+    h.absorb(&instance.to_le_bytes());
+    h
+}
+
+fn absorb_checks(h: &mut Sponge, checks: &[[u128; 2]]) {
+    let mut bytes = Vec::with_capacity(32 * checks.len());
+    for c in checks {
+        bytes.extend_from_slice(&c[0].to_le_bytes());
+        bytes.extend_from_slice(&c[1].to_le_bytes());
+    }
+    h.absorb(&bytes);
+}
+
+impl Trees {
+    /// Fresh trees, for the party that does not hold `delta`.
+    pub fn generate(sid: &Sid, instance: u64) -> (Trees, LevelSums, TreeCheck) {
+        let mut all = Vec::with_capacity(TREES * LEAVES);
+        let mut sums = [[[0u128; 2]; DEPTH]; TREES];
+        let mut check = TreeCheck { sums: [[0u8; 32]; TREES], digest: [0u8; 32] };
+        let mut h = check_hasher(sid, instance);
+        for tree in 0..TREES {
+            let mut nodes = vec![u128::from_le_bytes(rng::bytes())];
+            for level in 0..DEPTH {
+                let next = children(sid, instance, tree, level, &nodes);
+                wipe(&mut nodes);
+                nodes = next;
+                for j in 0..nodes.len() {
+                    sums[tree][level][j % 2] ^= nodes[j];
+                }
+            }
+            let (seeds, checks) = leaves(sid, instance, tree, &nodes);
+            wipe(&mut nodes);
+            absorb_checks(&mut h, &checks);
+            let mut x = [0u128; 2];
+            for c in &checks {
+                x[0] ^= c[0];
+                x[1] ^= c[1];
+            }
+            check.sums[tree][..16].copy_from_slice(&x[0].to_le_bytes());
+            check.sums[tree][16..].copy_from_slice(&x[1].to_le_bytes());
+            all.extend_from_slice(&seeds);
+        }
+        h.squeeze(&mut check.digest);
+        (Trees { seeds: all, instance, ctr: 0 }, sums, check)
+    }
+
+    /// The trees without the leaves at `delta`, from the sums of the siblings
+    /// of its paths: `sums[tree][level]` is the sum for the side that the path
+    /// does not take. `None` if the leaves fail the check.
+    pub fn puncture(sid: &Sid, instance: u64, delta: u128, sums: &[[u128; DEPTH]; TREES], check: &TreeCheck) -> Option<Trees> {
+        let mut all = Vec::with_capacity(TREES * LEAVES);
+        let mut h = check_hasher(sid, instance);
+        for tree in 0..TREES {
+            let mut nodes = vec![0u128];
+            let mut path = 0;
+            for level in 0..DEPTH {
+                let mut next = children(sid, instance, tree, level, &nodes);
+                wipe(&mut nodes);
+                let bit = path_bit(delta, tree, level);
+                let side = mask(1 - bit as u128);
+                let mut sibling = sums[tree][level];
+                for j in 0..next.len() / 2 {
+                    let known = !equal(j, path);
+                    next[2 * j] &= known;
+                    next[2 * j + 1] &= known;
+                    sibling ^= (next[2 * j + 1] & side) | (next[2 * j] & !side);
+                }
+                for j in 0..next.len() / 2 {
+                    let here = equal(j, path);
+                    next[2 * j + 1] |= sibling & here & side;
+                    next[2 * j] |= sibling & here & !side;
+                }
+                path = 2 * path + bit;
+                nodes = next;
+            }
+            let (seeds, mut checks) = leaves(sid, instance, tree, &nodes);
+            wipe(&mut nodes);
+            let mut missing = [
+                u128::from_le_bytes(check.sums[tree][..16].try_into().unwrap()),
+                u128::from_le_bytes(check.sums[tree][16..].try_into().unwrap()),
+            ];
+            for j in 0..LEAVES {
+                let known = !equal(j, path);
+                for w in 0..2 {
+                    checks[j][w] &= known;
+                    missing[w] ^= checks[j][w];
+                }
+            }
+            for j in 0..LEAVES {
+                let here = equal(j, path);
+                for w in 0..2 {
+                    checks[j][w] |= missing[w] & here;
+                }
+            }
+            absorb_checks(&mut h, &checks);
+            all.extend_from_slice(&seeds);
+        }
+        let mut digest = [0u8; 32];
+        h.squeeze(&mut digest);
+        if digest != check.digest {
+            return None;
+        }
+        Some(Trees { seeds: all, instance, ctr: 0 })
+    }
+
+    /// Fig. 13, step 7: a sum over the leaves of the first tree whose index is
+    /// even. A party knows them all if and only if its `delta` is odd.
+    pub fn even_sum(&self, sid: &Sid) -> u128 {
+        let mut sum = 0;
+        for j in 0..LEAVES / 2 {
+            sum ^= wide(&hash(domain::DELTA_LSB, sid, self.seeds[2 * j], &[self.instance]), 0);
+        }
+        sum
+    }
+
+    /// Expands the leaves of one tree to `words` 64-bit words each. Returns
+    /// their sum, and for each bit of the leaf index the sum over the leaves
+    /// that have it. Leaf `skip` counts as zero.
+    pub fn expand(&self, sid: &Sid, tree: usize, words: usize, skip: Option<usize>) -> (Vec<u64>, Vec<Vec<u64>>) {
+        let mut total = vec![0u64; words];
+        let mut planes = vec![vec![0u64; words]; DEPTH];
+        let place = self.instance << 32 | (tree as u64) << 16;
+        let mut buf = vec![[0u64; OUTPUT_WORDS]; LEAVES];
+        let mut start = 0;
+        while start < words {
+            let count = (words - start).min(OUTPUT_WORDS);
+            let ctr = self.ctr + (start / OUTPUT_WORDS) as u64;
+            for j in 0..LEAVES {
+                let out = hash(domain::EXPAND, sid, self.seeds[tree * LEAVES + j], &[place, ctr]);
+                buf[j].copy_from_slice(&out[..OUTPUT_WORDS]);
+            }
+            if let Some(point) = skip {
+                for j in 0..LEAVES {
+                    let known = !equal(j, point) as u64;
+                    for i in 0..OUTPUT_WORDS {
+                        buf[j][i] &= known;
+                    }
+                }
+            }
+            for bit in 0..DEPTH {
+                let mut sum = [0u64; OUTPUT_WORDS];
+                for j in 0..LEAVES >> (bit + 1) {
+                    let (even, odd) = (buf[2 * j], buf[2 * j + 1]);
+                    for i in 0..OUTPUT_WORDS {
+                        sum[i] ^= odd[i];
+                        buf[j][i] = even[i] ^ odd[i];
+                    }
+                }
+                planes[bit][start..start + count].copy_from_slice(&sum[..count]);
+            }
+            total[start..start + count].copy_from_slice(&buf[0][..count]);
+            start += count;
+        }
+        (total, planes)
+    }
+
+    /// Makes `n` COTs, a multiple of 128, for the party without `delta`: the
+    /// bits and their tags. `bind` is a hash of all that came before.
+    pub fn extend(&mut self, sid: &Sid, bind: &[u8; 32], n: usize) -> (Cots, Extension) {
+        let words = (n + EXTRA) / 64;
+        let mut planes = Vec::with_capacity(128);
+        let mut u = Vec::new();
+        let mut corrections = Vec::with_capacity((TREES - 1) * words);
+        for tree in 0..TREES {
+            let (total, p) = self.expand(sid, tree, words, None);
+            planes.extend(p);
+            if tree == 0 {
+                u = total;
+            } else {
+                for i in 0..words {
+                    corrections.push(total[i] ^ u[i]);
+                }
+            }
+        }
+        let chi = challenge(sid, self.instance, bind, &corrections, n / 128);
+        let sum = combine(&u, &chi);
+        let mut h = compare_hasher(sid, self.instance, self.ctr, sum);
+        for p in &planes {
+            h.absorb(&combine(p, &chi).to_le_bytes());
+        }
+        let mut digest = [0u8; 32];
+        h.squeeze(&mut digest);
+        self.ctr += words as u64;
+        let last = wide(&planes[0], n / 64) ^ wide(&u, n / 64) & mask(self.instance as u128);
+        let cots = Cots { bits: (0..n).map(|i| (u[i / 64] >> (i % 64) & 1) as u8).collect(), tags: transpose(&planes, n), lsb: last };
+        (cots, Extension { corrections, sum, digest })
+    }
+
+    /// The keys for `extend`'s COTs, for the party with `delta`. `None` if the
+    /// message fails the check.
+    pub fn extend_check(&mut self, sid: &Sid, bind: &[u8; 32], delta: u128, n: usize, msg: &Extension) -> Option<Keys> {
+        let words = (n + EXTRA) / 64;
+        if msg.corrections.len() != (TREES - 1) * words {
+            return None;
+        }
+        let mut planes = Vec::with_capacity(128);
+        for tree in 0..TREES {
+            let point = chunk(delta, tree);
+            let (total, mut p) = self.expand(sid, tree, words, Some(point));
+            for bit in 0..DEPTH {
+                let m = mask((point >> bit & 1) as u128) as u64;
+                for i in 0..words {
+                    let d = if tree == 0 { 0 } else { msg.corrections[(tree - 1) * words + i] };
+                    p[bit][i] ^= (total[i] ^ d) & m;
+                }
+            }
+            planes.extend(p);
+        }
+        let chi = challenge(sid, self.instance, bind, &msg.corrections, n / 128);
+        let mut h = compare_hasher(sid, self.instance, self.ctr, msg.sum);
+        for i in 0..128 {
+            h.absorb(&(combine(&planes[i], &chi) ^ msg.sum & mask(delta >> i & 1)).to_le_bytes());
+        }
+        let mut digest = [0u8; 32];
+        h.squeeze(&mut digest);
+        self.ctr += words as u64;
+        if digest != msg.digest {
+            return None;
+        }
+        Some(Keys { keys: transpose(&planes, n), lsb: wide(&planes[0], n / 64) })
+    }
+}
+
+/// COTs of the party without `delta`.
+pub struct Cots {
+    pub bits: Vec<u8>,
+    pub tags: Vec<u128>,
+    /// The lowest bits that the keys of the extra rows must have if `delta`'s
+    /// lowest bit is right.
+    pub lsb: u128,
+}
+
+/// COTs of the party with `delta`.
+pub struct Keys {
+    pub keys: Vec<u128>,
+    /// The lowest bits of the extra rows, to show `delta`'s lowest bit.
+    pub lsb: u128,
+}
+
+impl Drop for Cots {
+    fn drop(&mut self) {
+        wipe(&mut self.bits);
+        wipe(&mut self.tags);
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        wipe(&mut self.keys);
+    }
+}
+
+/// The message of `extend`.
+pub struct Extension {
+    pub corrections: Vec<u64>,
+    pub sum: u128,
+    pub digest: [u8; 32],
+}
+
+impl Extension {
+    pub fn write(&self, w: &mut Writer) {
+        for c in &self.corrections {
+            w.bytes(&c.to_le_bytes());
+        }
+        w.bytes(&self.sum.to_le_bytes()).bytes(&self.digest);
+    }
+
+    pub fn read(r: &mut Reader, n: usize) -> Option<Extension> {
+        let count = (TREES - 1) * (n + EXTRA) / 64;
+        let data = r.take(8 * count)?;
+        let corrections = data.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        Some(Extension { corrections, sum: u128::from_le_bytes(r.array()?), digest: r.array()? })
+    }
+}
+
+pub fn challenge(sid: &Sid, instance: u64, bind: &[u8; 32], corrections: &[u64], blocks: usize) -> Vec<u128> {
+    let mut h = Sponge::shake128();
+    h.absorb(b"aesop/cot-challenge/v1");
+    for w in sid {
+        h.absorb(&w.to_le_bytes());
+    }
+    h.absorb(&instance.to_le_bytes());
+    h.absorb(bind);
+    let mut bytes = Vec::with_capacity(8 * corrections.len());
+    for c in corrections {
+        bytes.extend_from_slice(&c.to_le_bytes());
+    }
+    h.absorb(&bytes);
+    let mut out = vec![0u8; 16 * blocks];
+    h.squeeze(&mut out);
+    out.chunks_exact(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// The universal hash of one plane: the extra block, plus the others times the
+/// challenge.
+pub fn combine(plane: &[u64], chi: &[u128]) -> u128 {
+    let blocks: Vec<u128> = (0..chi.len() + 1).map(|i| wide(plane, 2 * i)).collect();
+    gf128::dot(&blocks[..chi.len()], chi) ^ blocks[chi.len()]
+}
+
+pub fn compare_hasher(sid: &Sid, instance: u64, ctr: u64, sum: u128) -> Sponge {
+    let mut h = Sponge::sha3_256();
+    h.absorb(b"aesop/cot-compare/v1");
+    for w in sid {
+        h.absorb(&w.to_le_bytes());
+    }
+    h.absorb(&instance.to_le_bytes());
+    h.absorb(&ctr.to_le_bytes());
+    h.absorb(&sum.to_le_bytes());
+    h
+}
+
+/// The first `n` rows of the matrix whose 128 columns are `planes`.
+fn transpose(planes: &[Vec<u64>], n: usize) -> Vec<u128> {
+    let mut out = Vec::with_capacity(n);
+    for block in 0..n / 128 {
+        let mut m = [0u128; 128];
+        for i in 0..128 {
+            m[i] = wide(&planes[i], 2 * block);
+        }
+        let mut width = 64;
+        let mut low = u64::MAX as u128;
+        while width > 0 {
+            let mut i = 0;
+            while i < 128 {
+                for j in i..i + width {
+                    let t = ((m[j] >> width) ^ m[j + width]) & low;
+                    m[j + width] ^= t;
+                    m[j] ^= t << width;
+                }
+                i += 2 * width;
+            }
+            width /= 2;
+            low ^= low << width;
+        }
+        out.extend_from_slice(&m);
+    }
+    out
+}
+
+/// The base OT choices of the party with `delta`, one for two levels: the sides
+/// that the path does not take.
+pub fn base_choices(delta: u128) -> Vec<u8> {
+    let mut out = Vec::with_capacity(TREES * DEPTH / 2);
+    for tree in 0..TREES {
+        for v in 0..DEPTH / 2 {
+            out.push((2 * (1 - path_bit(delta, tree, 2 * v)) + (1 - path_bit(delta, tree, 2 * v + 1))) as u8);
+        }
+    }
+    out
+}
+
+/// The base OT tables of the party with the whole trees.
+pub fn base_tables(sums: &LevelSums) -> Vec<Table> {
+    let mut out = Vec::with_capacity(TREES * DEPTH / 2);
+    for tree in 0..TREES {
+        for v in 0..DEPTH / 2 {
+            let mut t = [[0u8; 32]; 4];
+            for a in 0..4 {
+                t[a][..16].copy_from_slice(&sums[tree][2 * v][a >> 1].to_le_bytes());
+                t[a][16..].copy_from_slice(&sums[tree][2 * v + 1][a & 1].to_le_bytes());
+            }
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The sums for `Trees::puncture` from the base OT outputs.
+pub fn sums_from_base(outputs: &[[u8; 32]]) -> [[u128; DEPTH]; TREES] {
+    let mut sums = [[0u128; DEPTH]; TREES];
+    for i in 0..outputs.len() {
+        let (tree, v) = (i / (DEPTH / 2), i % (DEPTH / 2));
+        sums[tree][2 * v] = u128::from_le_bytes(outputs[i][..16].try_into().unwrap());
+        sums[tree][2 * v + 1] = u128::from_le_bytes(outputs[i][16..].try_into().unwrap());
+    }
+    sums
+}
+
+/// Fig. 13, step 5: a one-time pad from the key or tag of COT `i`.
+fn ot_mask(sid: &Sid, x: u128, i: usize) -> u128 {
+    wide(&hash(domain::OT_MASK, sid, x, &[i as u64]), 0)
+}
+
+/// Beaver's trick, receiver: one correction bit for each level of each tree, for
+/// the holder of the second `delta` with 128 COTs of the first instance.
+pub fn reverse_choices(delta: u128, cots: &Cots) -> u128 {
+    let mut out = 0;
+    for i in 0..TREES * DEPTH {
+        let want = 1 - path_bit(delta, i / DEPTH, i % DEPTH) as u128;
+        out |= (want ^ cots.bits[i] as u128) << i;
+    }
+    out
+}
+
+/// Beaver's trick, sender: both sums of each level under pads, of which the
+/// receiver can remove one.
+pub fn reverse_send(sid: &Sid, sums: &LevelSums, keys: &Keys, delta: u128, choices: u128) -> Vec<[u128; 2]> {
+    let mut out = Vec::with_capacity(TREES * DEPTH);
+    for i in 0..TREES * DEPTH {
+        let k = keys.keys[i];
+        let flip = delta & mask(choices >> i & 1);
+        let s = &sums[i / DEPTH][i % DEPTH];
+        out.push([s[0] ^ ot_mask(sid, k ^ flip, i), s[1] ^ ot_mask(sid, k ^ flip ^ delta, i)]);
+    }
+    out
+}
+
+pub fn reverse_receive(sid: &Sid, delta: u128, cots: &Cots, msg: &[[u128; 2]]) -> [[u128; DEPTH]; TREES] {
+    let mut sums = [[0u128; DEPTH]; TREES];
+    for i in 0..TREES * DEPTH {
+        let side = mask(1 - path_bit(delta, i / DEPTH, i % DEPTH) as u128);
+        let pad = ot_mask(sid, cots.tags[i], i);
+        sums[i / DEPTH][i % DEPTH] = pad ^ (msg[i][1] & side) ^ (msg[i][0] & !side);
+    }
+    sums
+}

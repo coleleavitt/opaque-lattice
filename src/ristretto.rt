@@ -1,0 +1,239 @@
+//! The prime-order group ristretto255 (RFC 9496), on Curve25519 points in
+//! extended coordinates (Hisil, Wong, Carter and Dawson, ASIACRYPT 2008).
+//!
+//! No branch and no table index depends on a coordinate or a scalar. `decode`
+//! reveals only whether it accepted.
+
+use crate::fp25519::{Fe, SQRT_MINUS_ONE};
+use crate::scalar25519::Scalar;
+use crate::sha512::{BLOCK_LEN, Sha512};
+use crate::zeroize::wipe;
+
+const D: Fe = Fe([929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575]);
+const D2: Fe = Fe([1859910466990425, 932731440258426, 1072319116312658, 1815898335770999, 633789495995903]);
+const SQRT_AD_MINUS_ONE: Fe = Fe([2241493124984347, 425987919032274, 2207028919301688, 1220490630685848, 974799131293748]);
+const INVSQRT_A_MINUS_D: Fe = Fe([278908739862762, 821645201101625, 8113234426968, 1777959178193151, 2118520810568447]);
+const ONE_MINUS_D_SQ: Fe = Fe([1136626929484150, 1998550399581263, 496427632559748, 118527312129759, 45110755273534]);
+const D_MINUS_ONE_SQ: Fe = Fe([1507062230895904, 1572317787530805, 683053064812840, 317374165784489, 1572899562415810]);
+
+pub const BYTES: usize = 32;
+
+/// A group element: one of the curve points that represent it, with
+/// `x = X/Z`, `y = Y/Z`, `x y = T/Z`.
+#[derive(Clone, Copy)]
+pub struct Point {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+}
+
+const GENERATOR: Point = Point {
+    x: Fe([1738742601995546, 1146398526822698, 2070867633025821, 562264141797630, 587772402128613]),
+    y: Fe([1801439850948184, 1351079888211148, 450359962737049, 900719925474099, 1801439850948198]),
+    z: Fe([1, 0, 0, 0, 0]),
+    t: Fe([1841354044333475, 16398895984059, 755974180946558, 900171276175154, 1821297809914039]),
+};
+
+impl Point {
+    pub fn identity() -> Point {
+        Point { x: Fe::zero(), y: Fe::one(), z: Fe::one(), t: Fe::zero() }
+    }
+
+    pub fn generator() -> Point {
+        GENERATOR
+    }
+
+    /// RFC 9496 section 4.3.1. Accepts the identity; `is_identity` tells.
+    pub fn decode(b: &[u8; 32]) -> Option<Point> {
+        let s = Fe::from_canonical_bytes(b)?;
+        let one = Fe::one();
+        let ss = s.square();
+        let u1 = one.sub(&ss);
+        let u2 = one.add(&ss);
+        let u2_sqr = u2.square();
+        let v = D.mul(&u1.square()).neg().sub(&u2_sqr);
+        let (was_square, invsqrt) = Fe::sqrt_ratio_m1(&one, &v.mul(&u2_sqr));
+        let den_x = invsqrt.mul(&u2);
+        let den_y = invsqrt.mul(&den_x).mul(&v);
+        let x = s.add(&s).mul(&den_x).abs();
+        let y = u1.mul(&den_y);
+        let t = x.mul(&y);
+        let bad = s.is_negative() | (1 ^ was_square) | t.is_negative() | y.is_zero();
+        if bad == 0 { Some(Point { x, y, z: one, t }) } else { None }
+    }
+
+    /// RFC 9496 section 4.3.2.
+    pub fn encode(&self) -> [u8; 32] {
+        let u1 = self.z.add(&self.y).mul(&self.z.sub(&self.y));
+        let u2 = self.x.mul(&self.y);
+        let (_, invsqrt) = Fe::sqrt_ratio_m1(&Fe::one(), &u1.mul(&u2.square()));
+        let den1 = invsqrt.mul(&u1);
+        let den2 = invsqrt.mul(&u2);
+        let z_inv = den1.mul(&den2).mul(&self.t);
+        let ix = self.x.mul(&SQRT_MINUS_ONE);
+        let iy = self.y.mul(&SQRT_MINUS_ONE);
+        let enchanted = den1.mul(&INVSQRT_A_MINUS_D);
+        let rotate = self.t.mul(&z_inv).is_negative();
+        let x = self.x.select(&iy, rotate);
+        let y = self.y.select(&ix, rotate);
+        let den_inv = den2.select(&enchanted, rotate);
+        let y = y.negate_if(x.mul(&z_inv).is_negative());
+        den_inv.mul(&self.z.sub(&y)).abs().to_bytes()
+    }
+
+    /// Whether both represent the same group element (section 4.3.3).
+    pub fn equals(&self, q: &Point) -> bool {
+        let a = self.x.mul(&q.y).ct_eq(&self.y.mul(&q.x));
+        let b = self.y.mul(&q.y).ct_eq(&self.x.mul(&q.x));
+        a | b == 1
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.equals(&Point::identity())
+    }
+
+    /// Complete: also right for equal points and for the identity.
+    pub fn add(&self, q: &Point) -> Point {
+        let a = self.y.sub(&self.x).mul(&q.y.sub(&q.x));
+        let b = self.y.add(&self.x).mul(&q.y.add(&q.x));
+        let c = self.t.mul(&D2).mul(&q.t);
+        let zz = self.z.mul(&q.z);
+        let d = zz.add(&zz);
+        let (e, f, g, h) = (b.sub(&a), d.sub(&c), d.add(&c), b.add(&a));
+        Point { x: e.mul(&f), y: g.mul(&h), z: f.mul(&g), t: e.mul(&h) }
+    }
+
+    pub fn double(&self) -> Point {
+        let a = self.x.square();
+        let b = self.y.square();
+        let zz = self.z.square();
+        let h = a.add(&b);
+        let e = h.sub(&self.x.add(&self.y).square());
+        let g = a.sub(&b);
+        let f = zz.add(&zz).add(&g);
+        Point { x: e.mul(&f), y: g.mul(&h), z: f.mul(&g), t: e.mul(&h) }
+    }
+
+    pub fn neg(&self) -> Point {
+        Point { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() }
+    }
+
+    pub fn sub(&self, q: &Point) -> Point {
+        self.add(&q.neg())
+    }
+
+    /// `b` if `c == 1`, `self` if `c == 0`.
+    fn select(&self, b: &Point, c: u8) -> Point {
+        Point { x: self.x.select(&b.x, c), y: self.y.select(&b.y, c), z: self.z.select(&b.z, c), t: self.t.select(&b.t, c) }
+    }
+
+    /// `k * self`, in constant time: windows of four bits, each looked up by
+    /// reading the whole table of 0..15 times `self`.
+    pub fn mul(&self, k: &Scalar) -> Point {
+        let mut table = [Point::identity(); 16];
+        for i in 1..16 {
+            table[i] = table[i - 1].add(self);
+        }
+        let mut bytes = k.to_bytes();
+        let mut r = Point::identity();
+        for i in (0..64).rev() {
+            if i != 63 {
+                r = r.double().double().double().double();
+            }
+            let digit = (bytes[i / 2] >> (4 * (i % 2))) & 15;
+            let mut term = lookup(&table, digit);
+            r = r.add(&term);
+            term.wipe();
+        }
+        wipe(&mut bytes);
+        // The table holds multiples of `self`, which may be a hashed password.
+        for p in table.iter_mut() {
+            p.wipe();
+        }
+        r
+    }
+
+    pub fn mul_generator(k: &Scalar) -> Point {
+        GENERATOR.mul(k)
+    }
+
+    /// The element derivation function (section 4.3.4), a one-way map from
+    /// 64 uniform bytes.
+    pub fn from_uniform_bytes(b: &[u8; 64]) -> Point {
+        let lo: [u8; 32] = b[..32].try_into().unwrap();
+        let hi: [u8; 32] = b[32..].try_into().unwrap();
+        map(&lo).add(&map(&hi))
+    }
+
+    /// `hash_to_ristretto255` of RFC 9380 appendix B, with
+    /// `expand_message_xmd` and SHA-512.
+    pub fn hash_to_group(msg: &[u8], dst: &[u8]) -> Point {
+        let mut uniform = expand_message_xmd(&[msg], dst);
+        let p = Point::from_uniform_bytes(&uniform);
+        wipe(&mut uniform);
+        p
+    }
+
+    pub fn wipe(&mut self) {
+        wipe(&mut self.x.0);
+        wipe(&mut self.y.0);
+        wipe(&mut self.z.0);
+        wipe(&mut self.t.0);
+    }
+}
+
+/// `table[digit]`, reading every entry.
+fn lookup(table: &[Point; 16], digit: u8) -> Point {
+    let mut out = table[0];
+    for i in 1..16 {
+        let hit = ((digit ^ i as u8) as u16).wrapping_sub(1) >> 15;
+        out = out.select(&table[i], std::hint::black_box(hit as u8));
+    }
+    out
+}
+
+/// MAP of section 4.3.4. The top bit of `b` is ignored.
+fn map(b: &[u8; 32]) -> Point {
+    let one = Fe::one();
+    let t = Fe::from_bytes(b);
+    let r = SQRT_MINUS_ONE.mul(&t.square());
+    let u = r.add(&one).mul(&ONE_MINUS_D_SQ);
+    let v = one.neg().sub(&r.mul(&D)).mul(&r.add(&D));
+    let (was_square, s) = Fe::sqrt_ratio_m1(&u, &v);
+    let s = s.mul(&t).abs().neg().select(&s, was_square);
+    let c = r.select(&one.neg(), was_square);
+    let n = c.mul(&r.sub(&one)).mul(&D_MINUS_ONE_SQ).sub(&v);
+    let w0 = s.add(&s).mul(&v);
+    let w1 = n.mul(&SQRT_AD_MINUS_ONE);
+    let ss = s.square();
+    let w2 = one.sub(&ss);
+    let w3 = one.add(&ss);
+    Point { x: w0.mul(&w3), y: w2.mul(&w1), z: w1.mul(&w3), t: w0.mul(&w2) }
+}
+
+/// `expand_message_xmd` of RFC 9380 section 5.3.1 with SHA-512, for 64 bytes
+/// of output. The message is the concatenation of `msg`.
+pub fn expand_message_xmd(msg: &[&[u8]], dst: &[u8]) -> [u8; 64] {
+    assert!(dst.len() <= 255);
+    let dst_len = [dst.len() as u8];
+    let mut h = Sha512::new();
+    h.update(&[0u8; BLOCK_LEN]);
+    for part in msg {
+        h.update(part);
+    }
+    h.update(&[0, 64, 0]);
+    h.update(dst);
+    h.update(&dst_len);
+    let mut b0 = [0u8; 64];
+    h.finish(&mut b0);
+    h.reset();
+    h.update(&b0);
+    h.update(&[1]);
+    h.update(dst);
+    h.update(&dst_len);
+    let mut out = [0u8; 64];
+    h.finish(&mut out);
+    wipe(&mut b0);
+    out
+}

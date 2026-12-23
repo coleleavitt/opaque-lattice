@@ -1,0 +1,1159 @@
+//! AESOP: an OPRF that is secure against malicious clients and malicious servers
+//! (Cui, Guo, Wang, Yang, Yang, Yu and Zhang, eprint 2026/3223). The parties
+//! evaluate AES with authenticated garbling; the assumptions are AES,
+//! SHA-2, SHA-3 and Module-LWE as in ML-KEM.
+//!
+//! `F_k(x) = SHA-512(label || len(x) || x || AES_k(SHA3-256(x)[..16]))`
+//!
+//! `Params` picks AES-128 as in the paper or AES-256, the statistical security,
+//! and how many inputs one run evaluates. A batch is one circuit with one set of
+//! key wires, so its inputs all use the same key.
+//!
+//! Twelve messages, the client first. Nothing depends on a party's input until
+//! all checks of the preprocessing have passed for that party.
+//!
+//! | # | from | content |
+//! |---|---|---|
+//! | 1 | client | a nonce |
+//! | 2 | server | a nonce, base OT request |
+//! | 3 | client | base OT reply, tree check, COTs under the server's delta |
+//! | 4 | server | trees for the client's delta, COTs under it, leaky AND rows, commitment to a coin |
+//! | 5 | client | leaky AND rows and product bits, its coin |
+//! | 6 | server | product bits, its coin, commitment for the equality check |
+//! | 7 | client | its value for the equality check, bucket openings, masks of the key wires |
+//! | 8 | server | its value, bucket openings, garbled circuit, masked key and its proof |
+//! | 9 | client | masked input |
+//! | 10 | server | the input's labels |
+//! | 11 | client | masked values of all gates, with a check |
+//! | 12 | server | its answer to the check, masks of the output |
+//!
+//! Messages 1 to 8 can run before the client knows `x`.
+//!
+//! The coin picks the buckets. Each party's leaky AND rows are fixed before it
+//! learns the other's part of the coin, and only a wrong row lets it guess a left
+//! input. The client opens the buckets before it has seen the server's value for
+//! the equality check. That reveals sums of random masks, and if the values
+//! differ the client stops before it uses its input.
+//!
+//! **Verifiability** (section 6.3): the server may publish `Key::commitment`, a
+//! SHA-256 hash of its key and a random string. A client that has it gets an
+//! output only if the server used that key. This costs about 46 kB.
+//!
+//! Random oracles are SHA-3 functions, where the paper uses fixed-key AES and
+//! SHA-256: they need no secret table lookups and no ideal cipher. The ideal
+//! cipher of the base OT is Rijndael-256.
+
+use crate::aesop_circuit::{self as circuit, Cipher, SHA256_ANDS};
+use crate::aesop_cot::{self as cot, Cots, Extension, Sid, TreeCheck, Trees, mask};
+use crate::aesop_garble::{self as garble, Tables};
+use crate::aesop_ot as ot4;
+use crate::aesop_prep::{self as prep, Buckets, Material, Opening, Params, Party, Prep, Share, pack_bits, unpack_bits};
+use crate::aesop_zk::{MASK_COTS, Prover, Value, Verifier};
+use crate::keccak::Sponge;
+use crate::sha256::sha256;
+use crate::wire::{Reader, Writer, tag};
+use crate::zeroize::{SecretVec, wipe};
+use crate::{hkdf, rng, sha512};
+
+const BASE_OTS: usize = cot::TREES * cot::DEPTH / 2;
+/// The client's COTs that carry the trees for its own delta.
+const REVERSE: usize = cot::TREES * cot::DEPTH;
+
+/// The random bytes that hide the key in its commitment.
+const BLIND_LEN: usize = 16;
+
+/// The COTs that the client gets, rounded up to a multiple of 128, which is what
+/// an extension makes.
+fn client_cots(params: &Params) -> usize {
+    (REVERSE + params.shares()).next_multiple_of(128)
+}
+
+/// How many bits of the key, and of its blind, the server commits to.
+fn committed_bits(params: &Params, verifiable: bool) -> usize {
+    8 * (params.cipher.key_len() + if verifiable { BLIND_LEN } else { 0 })
+}
+
+/// How many bits the server commits to in its proof.
+fn witness(params: &Params, verifiable: bool) -> usize {
+    committed_bits(params, verifiable) + params.cipher.schedule_ands() + if verifiable { SHA256_ANDS } else { 0 }
+}
+
+fn server_cots(params: &Params, verifiable: bool) -> usize {
+    (params.shares() + witness(params, verifiable) + MASK_COTS).next_multiple_of(128)
+}
+
+/// The server's key: an AES key, and the random string that hides it in the
+/// commitment.
+#[derive(Clone)]
+pub struct Key {
+    cipher: Cipher,
+    /// The AES key, then the blind.
+    bytes: Vec<u8>,
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        wipe(&mut self.bytes);
+    }
+}
+
+impl Key {
+    /// What a server publishes so that clients can check that it always uses
+    /// this key.
+    pub fn commitment(&self) -> [u8; 32] {
+        sha256(&self.bytes)
+    }
+}
+
+/// The per-credential key, as in RFC 9807's `DeriveKeyPair(seed, id)`. The keys
+/// for the two ciphers are independent.
+pub fn derive_key_for(cipher: Cipher, oprf_seed: &[u8; 64], credential_id: &[u8]) -> Key {
+    let salt: &[u8] = match cipher {
+        Cipher::Aes128 => b"opaque-lattice/aesop/key/v1",
+        Cipher::Aes256 => b"opaque-lattice/aesop/aes-256-key/v1",
+    };
+    let prk = hkdf::extract(salt, oprf_seed);
+    Key { cipher, bytes: hkdf::expand(&prk, credential_id, cipher.key_len() + BLIND_LEN) }
+}
+
+/// `derive_key_for` the paper's cipher.
+pub fn derive_key(oprf_seed: &[u8; 64], credential_id: &[u8]) -> Key {
+    derive_key_for(Params::PAPER.cipher, oprf_seed, credential_id)
+}
+
+/// The AES input block for an OPRF input.
+fn input_block(x: &[u8]) -> [u8; 16] {
+    let mut s = Sponge::sha3_256();
+    s.absorb(b"opaque-lattice/aesop/input/v1");
+    s.absorb(x);
+    let mut out = [0u8; 16];
+    s.squeeze(&mut out);
+    out
+}
+
+fn output(x: &[u8], block: &[u8]) -> [u8; 64] {
+    let mut h = sha512::Sha512::new();
+    h.update(b"opaque-lattice/aesop/finalize/v1");
+    h.update(&(x.len() as u64).to_be_bytes());
+    h.update(x);
+    h.update(block);
+    let mut out = [0u8; 64];
+    h.finish(&mut out);
+    out
+}
+
+/// Wires in the clear.
+struct Plain;
+
+impl circuit::Circuit for Plain {
+    type Wire = u8;
+    fn xor(&mut self, a: u8, b: u8) -> u8 { a ^ b }
+    fn not(&mut self, a: u8) -> u8 { a ^ 1 }
+    fn and(&mut self, a: u8, b: u8) -> u8 { a & b }
+}
+
+/// The PRF with the key in the clear.
+pub fn eval(key: &Key, x: &[u8]) -> [u8; 64] {
+    let mut k = unpack_bits(&key.bytes[..key.cipher.key_len()]);
+    let mut wires = circuit::key_schedule(&mut Plain, key.cipher, &k);
+    wires.extend(unpack_bits(&input_block(x)));
+    let block = pack_bits(&circuit::encrypt(&mut Plain, key.cipher, &wires));
+    wipe(&mut k);
+    wipe(&mut wires);
+    output(x, &block)
+}
+
+fn sha3(label: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut s = Sponge::sha3_256();
+    s.absorb(&(label.len() as u64).to_le_bytes());
+    s.absorb(label);
+    for p in parts {
+        s.absorb(&(p.len() as u64).to_le_bytes());
+        s.absorb(p);
+    }
+    let mut out = [0u8; 32];
+    s.squeeze(&mut out);
+    out
+}
+
+/// A running hash of all messages.
+#[derive(Clone, Copy, Default)]
+pub struct Transcript([u8; 32]);
+
+impl Transcript {
+    pub fn add(&mut self, message: &[u8]) {
+        self.0 = sha3(b"aesop/transcript/v1", &[&self.0, message]);
+    }
+
+    fn with(&self, part: &[u8]) -> [u8; 32] {
+        sha3(b"aesop/partial/v1", &[&self.0, part])
+    }
+
+    fn field(&self, label: &[u8], part: &[u8]) -> u128 {
+        u128::from_le_bytes(sha3(label, &[&self.0, part])[..16].try_into().unwrap())
+    }
+}
+
+/// The session id for all hashes, and the one for the base OT.
+fn session(m1: &Msg1, server: &[u8; 32]) -> (Sid, [u8; 16]) {
+    let h = sha3(b"aesop/session/v1", &[&m1.to_bytes(), server]);
+    let o = sha3(b"aesop/base-ot-session/v1", &[&h]);
+    (core::array::from_fn(|i| u64::from_le_bytes(h[8 * i..8 * i + 8].try_into().unwrap())), o[..16].try_into().unwrap())
+}
+
+fn read_opening(r: &mut Reader, bits: usize) -> Option<Opening> {
+    Some(Opening { bits: r.take(bits / 8)?.to_vec(), digest: r.array()? })
+}
+
+fn read_u128(r: &mut Reader) -> Option<u128> {
+    Some(u128::from_le_bytes(r.array()?))
+}
+
+/// The start of a session.
+#[derive(Clone)]
+pub struct Msg1 {
+    pub nonce: [u8; 32],
+    pub params: Params,
+    /// Whether the client has a commitment and wants the proof for it.
+    pub verifiable: bool,
+}
+
+pub struct Msg2 {
+    pub nonce: [u8; 32],
+    pub ot: ot4::Request,
+}
+
+pub struct Msg3 {
+    pub ot: ot4::Reply,
+    pub check: TreeCheck,
+    pub cots: Extension,
+    /// Correction bits of Beaver's trick for the client's trees.
+    pub reverse: u128,
+}
+
+pub struct Msg4 {
+    /// Shows that the server's delta is even.
+    pub delta_lsb: u128,
+    pub reverse: Vec<[u128; 2]>,
+    pub check: TreeCheck,
+    pub cots: Extension,
+    pub rows: Vec<u8>,
+    pub coin_commitment: [u8; 32],
+}
+
+pub struct Msg5 {
+    /// Shows that the client's delta is odd.
+    pub even_sum: u128,
+    pub rows: Vec<u8>,
+    pub product_bits: Vec<u8>,
+    pub coin: [u8; 32],
+}
+
+pub struct Msg6 {
+    pub product_bits: Vec<u8>,
+    pub coin: [u8; 32],
+    pub equality_commitment: [u8; 32],
+}
+
+pub struct Msg7 {
+    pub equality: [u8; 32],
+    pub opened: Opening,
+    pub key_masks: Opening,
+}
+
+pub struct Msg8 {
+    /// Opens the commitment to the server's value, which has to be the client's.
+    pub equality_nonce: [u8; 32],
+    pub opened: Opening,
+    pub input_masks: Opening,
+    pub tables: Tables,
+    /// The key and all AND gates of its schedule (and of its hash), under
+    /// one-time pads.
+    pub witness: Vec<u8>,
+    pub proof: [u128; 2],
+    /// Shows that the hash of the key is the commitment.
+    pub hash_digest: Option<[u8; 32]>,
+    /// The masked key wires, opened from what the proof is about.
+    pub key_values: Opening,
+    pub key_labels: Vec<u128>,
+}
+
+pub struct Msg9 {
+    pub values: Vec<u8>,
+}
+
+pub struct Msg10 {
+    pub labels: Vec<u128>,
+}
+
+pub struct Msg11 {
+    pub gates: Vec<u8>,
+    pub check: [u8; 32],
+}
+
+pub struct Msg12 {
+    pub check: [u8; 32],
+    pub output_masks: Opening,
+}
+
+fn encode_params(params: &Params) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[0] = match params.cipher {
+        Cipher::Aes128 => 0,
+        Cipher::Aes256 => 1,
+    };
+    out[1..5].copy_from_slice(&(params.count as u32).to_be_bytes());
+    out[5..].copy_from_slice(&(params.statistical as u32).to_be_bytes());
+    out
+}
+
+impl Msg1 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::AESOP_MSG1)
+            .bytes(&self.nonce)
+            .bytes(&[self.verifiable as u8])
+            .bytes(&encode_params(&self.params))
+            .finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg1> {
+        Msg1::from_bytes_for(b, &Params::PAPER)
+    }
+
+    /// `None` if the client wants other parameters than the server's.
+    pub fn from_bytes_for(b: &[u8], params: &Params) -> Option<Msg1> {
+        let mut r = Reader::new(b, tag::AESOP_MSG1)?;
+        let nonce = r.array()?;
+        let [verifiable] = r.array()?;
+        let same = r.take(9)? == &encode_params(params)[..];
+        r.end()?;
+        if verifiable > 1 || !same {
+            return None;
+        }
+        Some(Msg1 { nonce, params: *params, verifiable: verifiable == 1 })
+    }
+}
+
+impl Msg2 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_MSG2);
+        w.bytes(&self.nonce);
+        self.ot.write(&mut w);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg2> {
+        let mut r = Reader::new(b, tag::AESOP_MSG2)?;
+        let m = Msg2 { nonce: r.array()?, ot: ot4::Request::read(&mut r, BASE_OTS)? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+/// The part of message 3 that the challenge for its COTs covers.
+fn write_msg3_start(w: &mut Writer, ot: &ot4::Reply, check: &TreeCheck) {
+    ot.write(w);
+    check.write(w);
+}
+
+fn bind_msg3(t: &Transcript, ot: &ot4::Reply, check: &TreeCheck) -> [u8; 32] {
+    let mut w = Writer::new(tag::AESOP_MSG3);
+    write_msg3_start(&mut w, ot, check);
+    t.with(&w.out)
+}
+
+impl Msg3 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_MSG3);
+        write_msg3_start(&mut w, &self.ot, &self.check);
+        self.cots.write(&mut w);
+        w.bytes(&self.reverse.to_le_bytes());
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg3> {
+        Msg3::from_bytes_for(b, &Params::PAPER)
+    }
+
+    pub fn from_bytes_for(b: &[u8], params: &Params) -> Option<Msg3> {
+        let mut r = Reader::new(b, tag::AESOP_MSG3)?;
+        let m = Msg3 {
+            ot: ot4::Reply::read(&mut r, BASE_OTS)?,
+            check: TreeCheck::read(&mut r)?,
+            cots: Extension::read(&mut r, client_cots(params))?,
+            reverse: read_u128(&mut r)?,
+        };
+        r.end()?;
+        Some(m)
+    }
+}
+
+/// The part of message 4 that the challenge for its COTs covers.
+fn write_msg4_start(w: &mut Writer, delta_lsb: u128, reverse: &[[u128; 2]], check: &TreeCheck) {
+    w.bytes(&delta_lsb.to_le_bytes());
+    for p in reverse {
+        w.bytes(&p[0].to_le_bytes()).bytes(&p[1].to_le_bytes());
+    }
+    check.write(w);
+}
+
+fn bind_msg4(t: &Transcript, delta_lsb: u128, reverse: &[[u128; 2]], check: &TreeCheck) -> [u8; 32] {
+    let mut w = Writer::new(tag::AESOP_MSG4);
+    write_msg4_start(&mut w, delta_lsb, reverse, check);
+    t.with(&w.out)
+}
+
+impl Msg4 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_MSG4);
+        write_msg4_start(&mut w, self.delta_lsb, &self.reverse, &self.check);
+        self.cots.write(&mut w);
+        w.bytes(&self.rows).bytes(&self.coin_commitment);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8], verifiable: bool) -> Option<Msg4> {
+        Msg4::from_bytes_for(b, &Params::PAPER, verifiable)
+    }
+
+    /// Its length depends on whether the client asked for the proof.
+    pub fn from_bytes_for(b: &[u8], params: &Params, verifiable: bool) -> Option<Msg4> {
+        let mut r = Reader::new(b, tag::AESOP_MSG4)?;
+        let delta_lsb = read_u128(&mut r)?;
+        let mut reverse = Vec::with_capacity(REVERSE);
+        for _ in 0..REVERSE {
+            reverse.push([read_u128(&mut r)?, read_u128(&mut r)?]);
+        }
+        let m = Msg4 {
+            delta_lsb,
+            reverse,
+            check: TreeCheck::read(&mut r)?,
+            cots: Extension::read(&mut r, server_cots(params, verifiable))?,
+            rows: r.take(params.rows_len())?.to_vec(),
+            coin_commitment: r.array()?,
+        };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Msg5 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::AESOP_MSG5)
+            .bytes(&self.even_sum.to_le_bytes())
+            .bytes(&self.rows)
+            .bytes(&self.product_bits)
+            .bytes(&self.coin)
+            .finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg5> {
+        Msg5::from_bytes_for(b, &Params::PAPER)
+    }
+
+    pub fn from_bytes_for(b: &[u8], params: &Params) -> Option<Msg5> {
+        let mut r = Reader::new(b, tag::AESOP_MSG5)?;
+        let m = Msg5 {
+            even_sum: read_u128(&mut r)?,
+            rows: r.take(params.rows_len())?.to_vec(),
+            product_bits: r.take(params.product_bits_len())?.to_vec(),
+            coin: r.array()?,
+        };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Msg6 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::AESOP_MSG6).bytes(&self.product_bits).bytes(&self.coin).bytes(&self.equality_commitment).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg6> {
+        Msg6::from_bytes_for(b, &Params::PAPER)
+    }
+
+    pub fn from_bytes_for(b: &[u8], params: &Params) -> Option<Msg6> {
+        let mut r = Reader::new(b, tag::AESOP_MSG6)?;
+        let m = Msg6 { product_bits: r.take(params.product_bits_len())?.to_vec(), coin: r.array()?, equality_commitment: r.array()? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+fn write_opening(w: &mut Writer, o: &Opening) {
+    w.bytes(&o.bits).bytes(&o.digest);
+}
+
+impl Msg7 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_MSG7);
+        w.bytes(&self.equality);
+        write_opening(&mut w, &self.opened);
+        write_opening(&mut w, &self.key_masks);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg7> {
+        Msg7::from_bytes_for(b, &Params::PAPER)
+    }
+
+    pub fn from_bytes_for(b: &[u8], params: &Params) -> Option<Msg7> {
+        let mut r = Reader::new(b, tag::AESOP_MSG7)?;
+        let m = Msg7 {
+            equality: r.array()?,
+            opened: read_opening(&mut r, params.opened())?,
+            key_masks: read_opening(&mut r, params.cipher.key_wires())?,
+        };
+        r.end()?;
+        Some(m)
+    }
+}
+
+fn read_labels(r: &mut Reader, n: usize) -> Option<Vec<u128>> {
+    Some(r.take(16 * n)?.chunks_exact(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
+impl Msg8 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_MSG8);
+        w.bytes(&self.equality_nonce);
+        write_opening(&mut w, &self.opened);
+        write_opening(&mut w, &self.input_masks);
+        for row in &self.tables.rows {
+            w.bytes(&row[0].to_le_bytes()).bytes(&row[1].to_le_bytes());
+        }
+        w.bytes(&pack_bits(&self.tables.select));
+        w.bytes(&self.witness).bytes(&self.proof[0].to_le_bytes()).bytes(&self.proof[1].to_le_bytes());
+        if let Some(d) = &self.hash_digest {
+            w.bytes(d);
+        }
+        write_opening(&mut w, &self.key_values);
+        for l in &self.key_labels {
+            w.bytes(&l.to_le_bytes());
+        }
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8], verifiable: bool) -> Option<Msg8> {
+        Msg8::from_bytes_for(b, &Params::PAPER, verifiable)
+    }
+
+    pub fn from_bytes_for(b: &[u8], params: &Params, verifiable: bool) -> Option<Msg8> {
+        let mut r = Reader::new(b, tag::AESOP_MSG8)?;
+        let equality_nonce = r.array()?;
+        let opened = read_opening(&mut r, params.opened())?;
+        let input_masks = read_opening(&mut r, 128 * params.count)?;
+        let mut rows = Vec::with_capacity(params.ands());
+        for _ in 0..params.ands() {
+            rows.push([read_u128(&mut r)?, read_u128(&mut r)?]);
+        }
+        let m = Msg8 {
+            equality_nonce,
+            opened,
+            input_masks,
+            tables: Tables { rows, select: unpack_bits(r.take(params.ands() / 8)?) },
+            witness: r.take(witness(params, verifiable).div_ceil(8))?.to_vec(),
+            proof: [read_u128(&mut r)?, read_u128(&mut r)?],
+            hash_digest: if verifiable { Some(r.array()?) } else { None },
+            key_values: read_opening(&mut r, params.cipher.key_wires())?,
+            key_labels: read_labels(&mut r, params.cipher.key_wires())?,
+        };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Msg9 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::AESOP_MSG9).bytes(&self.values).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg9> {
+        Msg9::from_bytes_for(b, &Params::PAPER)
+    }
+
+    pub fn from_bytes_for(b: &[u8], params: &Params) -> Option<Msg9> {
+        let mut r = Reader::new(b, tag::AESOP_MSG9)?;
+        let m = Msg9 { values: r.take(16 * params.count)?.to_vec() };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Msg10 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_MSG10);
+        for l in &self.labels {
+            w.bytes(&l.to_le_bytes());
+        }
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg10> {
+        Msg10::from_bytes_for(b, &Params::PAPER)
+    }
+
+    pub fn from_bytes_for(b: &[u8], params: &Params) -> Option<Msg10> {
+        let mut r = Reader::new(b, tag::AESOP_MSG10)?;
+        let m = Msg10 { labels: read_labels(&mut r, 128 * params.count)? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Msg11 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::AESOP_MSG11).bytes(&self.gates).bytes(&self.check).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg11> {
+        Msg11::from_bytes_for(b, &Params::PAPER)
+    }
+
+    pub fn from_bytes_for(b: &[u8], params: &Params) -> Option<Msg11> {
+        let mut r = Reader::new(b, tag::AESOP_MSG11)?;
+        let m = Msg11 { gates: r.take(params.ands() / 8)?.to_vec(), check: r.array()? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Msg12 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_MSG12);
+        w.bytes(&self.check);
+        write_opening(&mut w, &self.output_masks);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Msg12> {
+        Msg12::from_bytes_for(b, &Params::PAPER)
+    }
+
+    pub fn from_bytes_for(b: &[u8], params: &Params) -> Option<Msg12> {
+        let mut r = Reader::new(b, tag::AESOP_MSG12)?;
+        let m = Msg12 { check: r.array()?, output_masks: read_opening(&mut r, 128 * params.count)? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+const KEY_MASKS: &[u8] = b"aesop/open/key-masks/v1";
+const INPUT_MASKS: &[u8] = b"aesop/open/input-masks/v1";
+const OUTPUT_MASKS: &[u8] = b"aesop/open/output-masks/v1";
+const KEY_VALUES: &[u8] = b"aesop/open/key-values/v1";
+const KEY_HASH: &[u8] = b"aesop/open/key-hash/v1";
+
+/// What the client shows of its value for the equality check.
+fn equality_value(sid: &Sid, value: &[u8; 32]) -> [u8; 32] {
+    sha3(b"aesop/equality/v1", &[&sid[0].to_le_bytes(), value])
+}
+
+fn equality_commitment(sid: &Sid, value: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32] {
+    sha3(b"aesop/equality-commitment/v1", &[&sid[0].to_le_bytes(), value, nonce])
+}
+
+fn coin_commitment(sid: &Sid, coin: &[u8; 32]) -> [u8; 32] {
+    sha3(b"aesop/coin-commitment/v1", &[&sid[0].to_le_bytes(), coin])
+}
+
+fn joint_coin(server: &[u8; 32], client: &[u8; 32]) -> [u8; 32] {
+    sha3(b"aesop/coin/v1", &[server, client])
+}
+
+fn sum_check(from: u8, sid: &Sid, sum: u128) -> [u8; 32] {
+    sha3(b"aesop/sum-check/v1", &[&[from], &sid[0].to_le_bytes(), &sum.to_le_bytes()])
+}
+
+fn labels_for(zeros: &[u128], values: &[u8], delta: u128) -> Vec<u128> {
+    zeros.iter().zip(values).map(|(l, v)| l ^ delta & mask(*v as u128)).collect()
+}
+
+/// The server's state after each of its messages. A failed step consumes it.
+pub struct Server1 {
+    key: Key,
+    params: Params,
+    verifiable: bool,
+    pub transcript: Transcript,
+    party: Party,
+    ot: ot4::ReceiverState,
+}
+
+pub struct Server2 {
+    key: Key,
+    params: Params,
+    verifiable: bool,
+    pub transcript: Transcript,
+    party: Party,
+    trees: Trees,
+    prep: Prep,
+    /// Bits and tags for the proof.
+    proof_bits: Vec<u8>,
+    proof_tags: Vec<u128>,
+    pub coin: [u8; 32],
+}
+
+pub struct Server3 {
+    key: Key,
+    params: Params,
+    verifiable: bool,
+    pub transcript: Transcript,
+    party: Party,
+    buckets: Buckets,
+    proof_bits: Vec<u8>,
+    proof_tags: Vec<u128>,
+    equality: [u8; 32],
+    nonce: [u8; 32],
+}
+
+pub struct Server4 {
+    pub transcript: Transcript,
+    material: Material,
+    key_values: Vec<u8>,
+    /// The labels for masked value 0 of the client's input wires.
+    zeros: Vec<u128>,
+}
+
+pub struct Server5 {
+    pub transcript: Transcript,
+    material: Material,
+    values: Vec<u8>,
+}
+
+/// The client's state after each of its messages.
+pub struct Client1 {
+    msg: Msg1,
+    commitment: Option<[u8; 32]>,
+    pub transcript: Transcript,
+}
+
+pub struct Client2 {
+    params: Params,
+    commitment: Option<[u8; 32]>,
+    pub transcript: Transcript,
+    party: Party,
+    cots: Cots,
+}
+
+pub struct Client3 {
+    commitment: Option<[u8; 32]>,
+    pub transcript: Transcript,
+    party: Party,
+    prep: Prep,
+    product_bits: Vec<u8>,
+    /// Keys for the server's proof.
+    proof_keys: Vec<u128>,
+    server_coin: [u8; 32],
+    coin: [u8; 32],
+}
+
+pub struct Client4 {
+    commitment: Option<[u8; 32]>,
+    pub transcript: Transcript,
+    party: Party,
+    buckets: Buckets,
+    proof_keys: Vec<u128>,
+    equality: [u8; 32],
+    equality_commitment: [u8; 32],
+}
+
+/// A client that has checked the whole preprocessing.
+pub struct Client5 {
+    pub transcript: Transcript,
+    material: Material,
+    tables: Tables,
+    key_values: Vec<u8>,
+    key_labels: Vec<u128>,
+    input_masks: Vec<u8>,
+}
+
+pub struct Client6 {
+    x: Vec<SecretVec>,
+    ready: Client5,
+    values: Vec<u8>,
+}
+
+pub struct Client7 {
+    x: Vec<SecretVec>,
+    material: Material,
+    outputs: Vec<u8>,
+    sum: u128,
+}
+
+/// Message 1 for the paper's parameters. With a `commitment` the server has to
+/// prove that it uses the key in it.
+///
+/// `client_start`, `client_input`, `client_finish` and the messages' `from_bytes`
+/// are for `Params::PAPER`. Other parameters need `client_start_for`,
+/// `client_inputs`, `client_outputs` and `from_bytes_for`; the other steps take
+/// the parameters from the state.
+pub fn client_start(commitment: Option<[u8; 32]>) -> (Client1, Msg1) {
+    client_start_for(Params::PAPER, commitment)
+}
+
+pub fn client_start_for(params: Params, commitment: Option<[u8; 32]>) -> (Client1, Msg1) {
+    let msg = Msg1 { nonce: rng::bytes(), params, verifiable: commitment.is_some() };
+    let mut transcript = Transcript::default();
+    transcript.add(&msg.to_bytes());
+    (Client1 { msg: msg.clone(), commitment, transcript }, msg)
+}
+
+/// Message 2. Panics if the parameters are not for the key's cipher.
+pub fn server_start(key: &Key, m1: &Msg1) -> (Server1, Msg2) {
+    // Bit 0 has to be 0. Bit 1 is 1 so that labels show their masked values.
+    server_start_with(key, m1, u128::from_le_bytes(rng::bytes()) & !3 | 2)
+}
+
+/// Message 2 with a given global key.
+pub fn server_start_with(key: &Key, m1: &Msg1, delta: u128) -> (Server1, Msg2) {
+    assert!(m1.params.cipher == key.cipher);
+    let nonce = rng::bytes();
+    let (sid, ot_sid) = session(m1, &nonce);
+    let mut choices = cot::base_choices(delta);
+    let (ot, request) = ot4::receiver_request(&ot_sid, &choices);
+    wipe(&mut choices);
+    let msg = Msg2 { nonce, ot: request };
+    let mut transcript = Transcript::default();
+    transcript.add(&m1.to_bytes());
+    transcript.add(&msg.to_bytes());
+    (Server1 { key: key.clone(), params: m1.params, verifiable: m1.verifiable, transcript, party: Party { index: 0, delta, sid }, ot }, msg)
+}
+
+/// Message 3. `None` if message 2 is malformed.
+pub fn client_trees(state: Client1, m2: &Msg2) -> Option<(Client2, Msg3)> {
+    let Client1 { msg: m1, commitment, mut transcript } = state;
+    transcript.add(&m2.to_bytes());
+    let (sid, ot_sid) = session(&m1, &m2.nonce);
+    let party = Party { index: 1, delta: u128::from_le_bytes(rng::bytes()) | 1, sid };
+    let (mut trees, sums, check) = Trees::generate(&sid, 0);
+    let mut tables = cot::base_tables(&sums);
+    let ot = ot4::sender_reply(&ot_sid, &m2.ot, &tables)?;
+    for t in tables.iter_mut().flatten() {
+        wipe(t);
+    }
+    let (cots, extension) = trees.extend(&sid, &bind_msg3(&transcript, &ot, &check), client_cots(&m1.params));
+    let msg = Msg3 { ot, check, cots: extension, reverse: cot::reverse_choices(party.delta, &cots) };
+    transcript.add(&msg.to_bytes());
+    Some((Client2 { params: m1.params, commitment, transcript, party, cots }, msg))
+}
+
+/// Message 4. `None` if a check fails.
+pub fn server_trees(state: Server1, m3: &Msg3) -> Option<(Server2, Msg4)> {
+    let Server1 { key, params, verifiable, mut transcript, party, ot } = state;
+    let Party { delta, sid, .. } = party;
+    let received = cot::sums_from_base(&ot4::receiver_finish(ot, &m3.ot)?);
+    let mut punctured = Trees::puncture(&sid, 0, delta, &received, &m3.check)?;
+    let keys = punctured.extend_check(&sid, &bind_msg3(&transcript, &m3.ot, &m3.check), delta, client_cots(&params), &m3.cots)?;
+    transcript.add(&m3.to_bytes());
+
+    let (mut trees, sums, check) = Trees::generate(&sid, 1);
+    let reverse = cot::reverse_send(&sid, &sums, &keys, delta, m3.reverse);
+    let bind = bind_msg4(&transcript, keys.lsb, &reverse, &check);
+    let (cots, extension) = trees.extend(&sid, &bind, server_cots(&params, verifiable));
+    let mut shares = prep::shares(&params, &cots, 0, &keys, REVERSE);
+    let mut prep = Prep::new(params, party, &shares);
+    wipe(&mut shares);
+    let coin = rng::bytes();
+    let msg = Msg4 { delta_lsb: keys.lsb, reverse, check, cots: extension, rows: prep.rows(), coin_commitment: coin_commitment(&sid, &coin) };
+    transcript.add(&msg.to_bytes());
+    let state = Server2 {
+        key,
+        params,
+        verifiable,
+        transcript,
+        party,
+        trees,
+        prep,
+        proof_bits: cots.bits[params.shares()..].to_vec(),
+        proof_tags: cots.tags[params.shares()..].to_vec(),
+        coin,
+    };
+    Some((state, msg))
+}
+
+/// Message 5. `None` if a check fails.
+pub fn client_rows(state: Client2, m4: &Msg4) -> Option<(Client3, Msg5)> {
+    let Client2 { params, commitment, mut transcript, party, cots } = state;
+    let Party { delta, sid, .. } = party;
+    if m4.delta_lsb != cots.lsb {
+        return None;
+    }
+    let received = cot::reverse_receive(&sid, delta, &cots, &m4.reverse);
+    let mut punctured = Trees::puncture(&sid, 1, delta, &received, &m4.check)?;
+    let bind = bind_msg4(&transcript, m4.delta_lsb, &m4.reverse, &m4.check);
+    let keys = punctured.extend_check(&sid, &bind, delta, server_cots(&params, commitment.is_some()), &m4.cots)?;
+    transcript.add(&m4.to_bytes());
+
+    let mut shares = prep::shares(&params, &cots, REVERSE, &keys, 0);
+    let mut prep = Prep::new(params, party, &shares);
+    wipe(&mut shares);
+    let rows = prep.rows();
+    let product_bits = prep.product_bits(&m4.rows);
+    let msg = Msg5 { even_sum: punctured.even_sum(&sid), rows, product_bits: product_bits.clone(), coin: rng::bytes() };
+    transcript.add(&msg.to_bytes());
+    let state = Client3 {
+        commitment,
+        transcript,
+        party,
+        prep,
+        product_bits,
+        proof_keys: keys.keys[params.shares()..].to_vec(),
+        server_coin: m4.coin_commitment,
+        coin: msg.coin,
+    };
+    Some((state, msg))
+}
+
+/// Message 6. `None` if a check fails.
+pub fn server_products(state: Server2, m5: &Msg5) -> Option<(Server3, Msg6)> {
+    let Server2 { key, params, verifiable, mut transcript, party, trees, mut prep, proof_bits, proof_tags, coin } = state;
+    if m5.even_sum != trees.even_sum(&party.sid) {
+        return None;
+    }
+    transcript.add(&m5.to_bytes());
+    let product_bits = prep.product_bits(&m5.rows);
+    let equality = prep.products(&product_bits, &m5.product_bits);
+    let nonce = rng::bytes();
+    let msg = Msg6 { product_bits, coin, equality_commitment: equality_commitment(&party.sid, &equality, &nonce) };
+    transcript.add(&msg.to_bytes());
+    let buckets = prep.bucket(&joint_coin(&coin, &m5.coin));
+    Some((Server3 { key, params, verifiable, transcript, party, buckets, proof_bits, proof_tags, equality, nonce }, msg))
+}
+
+/// Message 7. `None` if a check fails.
+pub fn client_open(state: Client3, m6: &Msg6) -> Option<(Client4, Msg7)> {
+    let Client3 { commitment, mut transcript, party, mut prep, product_bits, proof_keys, server_coin, coin } = state;
+    if coin_commitment(&party.sid, &m6.coin) != server_coin {
+        return None;
+    }
+    transcript.add(&m6.to_bytes());
+    let equality = prep.products(&product_bits, &m6.product_bits);
+    let buckets = prep.bucket(&joint_coin(&m6.coin, &coin));
+    let msg = Msg7 {
+        equality: equality_value(&party.sid, &equality),
+        opened: buckets.open(),
+        key_masks: party.open(KEY_MASKS, buckets.material.inputs[..buckets.material.params.cipher.key_wires()].iter()),
+    };
+    transcript.add(&msg.to_bytes());
+    Some((Client4 { commitment, transcript, party, buckets, proof_keys, equality, equality_commitment: m6.equality_commitment }, msg))
+}
+
+/// Message 8, the first that depends on the key. `None` if a check fails.
+pub fn server_garble(state: Server3, m7: &Msg7) -> Option<(Server4, Msg8)> {
+    let Server3 { key, params, verifiable, mut transcript, party, buckets, mut proof_bits, mut proof_tags, equality, nonce } = state;
+    if m7.equality != equality_value(&party.sid, &equality) {
+        return None;
+    }
+    let key_wires = params.cipher.key_wires();
+    let opened = buckets.open();
+    let material = buckets.finish(&m7.opened)?;
+    let client_masks = party.check(KEY_MASKS, material.inputs[..key_wires].iter(), &m7.key_masks)?;
+    transcript.add(&m7.to_bytes());
+
+    // The proof: commit to the key, then to all gates.
+    let mut prover = Prover::new(&proof_bits, &proof_tags);
+    let mut bits = unpack_bits(&key.bytes);
+    let committed: Vec<Value> = bits[..committed_bits(&params, verifiable)].iter().map(|b| prover.commit(*b)).collect();
+    wipe(&mut bits);
+    let scheduled = circuit::key_schedule(&mut prover, params.cipher, &committed[..committed_bits(&params, false)]);
+    let as_share = |v: &Value| Share { bit: v.bit, tag: v.tag, key: 0 };
+    let hash_digest = if verifiable {
+        let hash: Vec<Share> = circuit::sha256_block(&mut prover, &committed, Value::default()).iter().map(as_share).collect();
+        Some(party.open(KEY_HASH, hash.iter()).digest)
+    } else {
+        None
+    };
+    let witness = pack_bits(&prover.corrections);
+    let proof = prover.finish(transcript.field(b"aesop/proof-challenge/v1", &witness));
+    wipe(&mut proof_bits);
+    wipe(&mut proof_tags);
+
+    // The masked key wires, with the tags that the proof gave them.
+    let values: Vec<Share> = (0..key_wires)
+        .map(|w| {
+            let (z, m) = (&scheduled[w], &material.inputs[w]);
+            Share { bit: z.bit ^ m.bit ^ client_masks[w], tag: z.tag ^ m.tag, key: 0 }
+        })
+        .collect();
+    let key_values: Vec<u8> = values.iter().map(|v| v.bit).collect();
+
+    let zeros: Vec<u128> = (0..params.inputs()).map(|_| u128::from_le_bytes(rng::bytes())).collect();
+    let msg = Msg8 {
+        equality_nonce: nonce,
+        opened,
+        input_masks: party.open(INPUT_MASKS, material.inputs[key_wires..].iter()),
+        tables: garble::garble(&material, &zeros),
+        witness,
+        proof,
+        hash_digest,
+        key_values: party.open(KEY_VALUES, values.iter()),
+        key_labels: labels_for(&zeros[..key_wires], &key_values, party.delta),
+    };
+    transcript.add(&msg.to_bytes());
+    Some((Server4 { transcript, material, key_values, zeros: zeros[key_wires..].to_vec() }, msg))
+}
+
+/// Checks message 8 and with it the whole preprocessing.
+pub fn client_check(state: Client4, m8: Msg8) -> Option<Client5> {
+    let Client4 { commitment, mut transcript, party, buckets, proof_keys, equality, equality_commitment: expected } = state;
+    if equality_commitment(&party.sid, &equality, &m8.equality_nonce) != expected {
+        return None;
+    }
+    let material = buckets.finish(&m8.opened)?;
+    let params = material.params;
+    let key_wires = params.cipher.key_wires();
+    let server_masks = party.check(INPUT_MASKS, material.inputs[key_wires..].iter(), &m8.input_masks)?;
+    let input_masks = material.inputs[key_wires..].iter().zip(&server_masks).map(|(s, b)| s.bit ^ b).collect();
+
+    let corrections = unpack_bits(&m8.witness);
+    let chi = transcript.field(b"aesop/proof-challenge/v1", &m8.witness);
+    let mut verifier = Verifier::new(&proof_keys, &corrections, party.delta, chi);
+    let committed: Vec<u128> = (0..committed_bits(&params, commitment.is_some())).map(|_| verifier.commit()).collect();
+    let scheduled = circuit::key_schedule(&mut verifier, params.cipher, &committed[..committed_bits(&params, false)]);
+    let as_share = |key: u128| Share { bit: 0, tag: 0, key };
+    if let Some(c) = commitment {
+        let hash: Vec<Share> = circuit::sha256_block(&mut verifier, &committed, 0).into_iter().map(as_share).collect();
+        party.check(KEY_HASH, hash.iter(), &Opening { bits: c.to_vec(), digest: m8.hash_digest? })?;
+    }
+    if !verifier.finish(&m8.proof) {
+        return None;
+    }
+    let values: Vec<Share> = (0..key_wires)
+        .map(|w| {
+            let m = &material.inputs[w];
+            as_share(scheduled[w] ^ m.times_delta(party.delta))
+        })
+        .collect();
+    let key_values = party.check(KEY_VALUES, values.iter(), &m8.key_values)?;
+    transcript.add(&m8.to_bytes());
+    Some(Client5 { transcript, material, tables: m8.tables, key_values, key_labels: m8.key_labels, input_masks })
+}
+
+/// Message 9, the first that depends on the client's input.
+pub fn client_input(ready: Client5, x: &[u8]) -> (Client6, Msg9) {
+    client_inputs(ready, &[x])
+}
+
+/// Message 9 for a batch. Panics unless there are as many inputs as the
+/// parameters say.
+pub fn client_inputs(mut ready: Client5, xs: &[&[u8]]) -> (Client6, Msg9) {
+    assert_eq!(xs.len(), ready.material.params.count);
+    let mut bits: Vec<u8> = xs.iter().flat_map(|x| unpack_bits(&input_block(x))).collect();
+    for (b, m) in bits.iter_mut().zip(&ready.input_masks) {
+        *b ^= m;
+    }
+    let msg = Msg9 { values: pack_bits(&bits) };
+    ready.transcript.add(&msg.to_bytes());
+    let mut values = ready.key_values.clone();
+    values.extend_from_slice(&bits);
+    (Client6 { x: xs.iter().map(|x| SecretVec(x.to_vec())).collect(), ready, values }, msg)
+}
+
+/// Message 10.
+pub fn server_labels(state: Server4, m9: &Msg9) -> (Server5, Msg10) {
+    let Server4 { mut transcript, material, key_values: mut values, mut zeros } = state;
+    let bits = unpack_bits(&m9.values);
+    let msg = Msg10 { labels: labels_for(&zeros, &bits, material.party.delta) };
+    wipe(&mut zeros);
+    transcript.add(&m9.to_bytes());
+    transcript.add(&msg.to_bytes());
+    values.extend_from_slice(&bits);
+    (Server5 { transcript, material, values }, msg)
+}
+
+/// Message 11.
+pub fn client_evaluate(state: Client6, m10: &Msg10) -> (Client7, Msg11) {
+    let Client6 { x, ready, values } = state;
+    let Client5 { mut transcript, material, tables, key_labels: mut labels, .. } = ready;
+    transcript.add(&m10.to_bytes());
+    labels.extend_from_slice(&m10.labels);
+    let trace = garble::evaluate(&material, &tables, &labels, &values);
+    wipe(&mut labels);
+    let gates = pack_bits(&trace.gates.iter().map(|g| g[2]).collect::<Vec<u8>>());
+    let sum = garble::check_sum(&material, &trace, transcript.field(b"aesop/gate-challenge/v1", &gates));
+    let check = sum_check(1, &material.party.sid, sum);
+    (Client7 { x, material, outputs: trace.outputs, sum }, Msg11 { gates, check })
+}
+
+/// Message 12. `None` if the client's masked values are wrong.
+pub fn server_finish(state: Server5, m11: &Msg11) -> Option<Msg12> {
+    let Server5 { transcript, material, values } = state;
+    let trace = garble::replay(material.params.cipher, &values, &unpack_bits(&m11.gates));
+    let sum = garble::check_sum(&material, &trace, transcript.field(b"aesop/gate-challenge/v1", &m11.gates));
+    let party = &material.party;
+    if m11.check != sum_check(1, &party.sid, sum) {
+        return None;
+    }
+    Some(Msg12 { check: sum_check(0, &party.sid, sum), output_masks: party.open(OUTPUT_MASKS, material.outputs.iter()) })
+}
+
+/// The OPRF's output. `None` if the server cheated.
+pub fn client_finish(state: Client7, m12: &Msg12) -> Option<[u8; 64]> {
+    client_outputs(state, m12).map(|o| o[0])
+}
+
+/// The OPRF's outputs for a batch. `None` if the server cheated.
+pub fn client_outputs(state: Client7, m12: &Msg12) -> Option<Vec<[u8; 64]>> {
+    let Client7 { x, material, outputs, sum } = state;
+    let party = &material.party;
+    if m12.check != sum_check(0, &party.sid, sum) {
+        return None;
+    }
+    let theirs = party.check(OUTPUT_MASKS, material.outputs.iter(), &m12.output_masks)?;
+    let mut bits: Vec<u8> = (0..outputs.len()).map(|i| outputs[i] ^ material.outputs[i].bit ^ theirs[i]).collect();
+    let mut blocks = pack_bits(&bits);
+    let out = x.iter().zip(blocks.chunks_exact(16)).map(|(x, block)| output(x, block)).collect();
+    wipe(&mut bits);
+    wipe(&mut blocks);
+    Some(out)
+}
+
+pub const MESSAGES: usize = 12;
+
+/// Runs both parties on one input through serialized messages, with the paper's
+/// parameters. Returns the client's output and the size of each message.
+pub fn run_local(key: &Key, x: &[u8], commitment: Option<[u8; 32]>) -> (Option<[u8; 64]>, Vec<usize>) {
+    let (out, sizes) = run_batch(Params::PAPER, key, &[x], commitment);
+    (out.map(|o| o[0]), sizes)
+}
+
+/// `run_local` for any parameters.
+pub fn run_batch(params: Params, key: &Key, xs: &[&[u8]], commitment: Option<[u8; 32]>) -> (Option<Vec<[u8; 64]>>, Vec<usize>) {
+    let mut sizes = Vec::with_capacity(MESSAGES);
+    let out = exchange(params, key, xs, commitment, &mut |_, bytes| sizes.push(bytes.len()));
+    (out, sizes)
+}
+
+/// `run_batch` with a hook that sees, and may change, each message on its way.
+/// It gets the message's number from 1.
+pub fn exchange(
+    params: Params,
+    key: &Key,
+    xs: &[&[u8]],
+    commitment: Option<[u8; 32]>,
+    wire: &mut dyn FnMut(usize, &mut Vec<u8>),
+) -> Option<Vec<[u8; 64]>> {
+    let verifiable = commitment.is_some();
+    let p = &params;
+    let mut n = 0;
+    let mut send = |mut bytes: Vec<u8>| {
+        n += 1;
+        wire(n, &mut bytes);
+        bytes
+    };
+    let (client, m) = client_start_for(params, commitment);
+    let (server, m) = server_start(key, &Msg1::from_bytes_for(&send(m.to_bytes()), p)?);
+    let (client, m) = client_trees(client, &Msg2::from_bytes(&send(m.to_bytes()))?)?;
+    let (server, m) = server_trees(server, &Msg3::from_bytes_for(&send(m.to_bytes()), p)?)?;
+    let (client, m) = client_rows(client, &Msg4::from_bytes_for(&send(m.to_bytes()), p, verifiable)?)?;
+    let (server, m) = server_products(server, &Msg5::from_bytes_for(&send(m.to_bytes()), p)?)?;
+    let (client, m) = client_open(client, &Msg6::from_bytes_for(&send(m.to_bytes()), p)?)?;
+    let (server, m) = server_garble(server, &Msg7::from_bytes_for(&send(m.to_bytes()), p)?)?;
+    let client = client_check(client, Msg8::from_bytes_for(&send(m.to_bytes()), p, verifiable)?)?;
+    let (client, m) = client_inputs(client, xs);
+    let (server, m) = server_labels(server, &Msg9::from_bytes_for(&send(m.to_bytes()), p)?);
+    let (client, m) = client_evaluate(client, &Msg10::from_bytes_for(&send(m.to_bytes()), p)?);
+    let m = server_finish(server, &Msg11::from_bytes_for(&send(m.to_bytes()), p)?)?;
+    client_outputs(client, &Msg12::from_bytes_for(&send(m.to_bytes()), p)?)
+}

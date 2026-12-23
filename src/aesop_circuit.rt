@@ -1,0 +1,401 @@
+//! The circuits of AESOP: AES with its key schedule split off, and one block of
+//! SHA-256 for the commitment to the key.
+
+/// Evaluates Boolean gates on some representation of a wire. The two inputs of
+/// `and` are not interchangeable for the preprocessing: see `SLOT`.
+pub trait Circuit {
+    type Wire: Copy;
+    fn xor(&mut self, a: Self::Wire, b: Self::Wire) -> Self::Wire;
+    fn not(&mut self, a: Self::Wire) -> Self::Wire;
+    fn and(&mut self, left: Self::Wire, right: Self::Wire) -> Self::Wire;
+}
+
+pub const SBOX_ANDS: usize = 28;
+/// The AND gates of `sha256_block`.
+pub const SHA256_ANDS: usize = 64 * (7 * 31 + 64) + 48 * 3 * 31 + 8 * 31;
+
+/// Where the S-box's AND gates go in the preprocessing. Gates `4 b` to
+/// `4 b + 3` are block `b`, and the right inputs of the four gates of a block sum
+/// to a public constant. So three authenticated bits give the right inputs for
+/// a block of the buckets.
+pub const SLOT: [usize; SBOX_ANDS] = [0, 1, 2, 3, 4, 8, 9, 12, 13, 5, 16, 17, 18, 14, 19, 10, 6, 7, 20, 11, 21, 24, 22, 15, 23, 25, 26, 27];
+
+fn xnor<C: Circuit>(c: &mut C, a: C::Wire, b: C::Wire) -> C::Wire {
+    let x = c.xor(a, b);
+    c.not(x)
+}
+
+/// `a & b` with `a ^ b` as the right input.
+fn and_sum<C: Circuit>(c: &mut C, a: C::Wire, b: C::Wire) -> C::Wire {
+    let sum = c.xor(a, b);
+    let t = c.and(a, sum);
+    c.xor(t, a)
+}
+
+/// The AES S-box with 28 AND gates. `x[0]` and the result's element 0 are the
+/// least significant bits.
+///
+/// The gate list is `aes-sbox-a28-ad5-g128-gd20-xx100-27` of NIST's circuit
+/// repository (<https://github.com/usnistgov/Circuits>), found by Milad Nasr. The
+/// left and right inputs, and the 5 uses of `and_sum`, are chosen so that
+/// the gates fall into the blocks of `SLOT`. Of NIST's circuits with 28 AND
+/// gates this is the only one where the choices `a`, `b` and `a ^ b` allow that.
+pub fn sbox<C: Circuit>(c: &mut C, x: [C::Wire; 8]) -> [C::Wire; 8] {
+    let [u7, u6, u5, u4, u3, u2, u1, u0] = x;
+    let t1 = c.xor(u6, u3);
+    let t2 = c.xor(u2, u0);
+    let t3 = c.xor(u4, u3);
+    let t4 = c.xor(u2, t1);
+    let t5 = c.xor(u4, t1);
+    let t6 = c.xor(u1, t2);
+    let t7 = xnor(c, u7, t2);
+    let t8 = c.xor(u7, t1);
+    let t9 = c.xor(u5, t3);
+    let t10 = xnor(c, u6, t4);
+    let t11 = xnor(c, u1, t5);
+    let t12 = xnor(c, u5, t6);
+    let t13 = xnor(c, u5, t7);
+    let t14 = xnor(c, u5, t8);
+    let a1 = c.and(t9, t4);
+    let t15 = xnor(c, t10, t11);
+    let t16 = xnor(c, u6, t13);
+    let t17 = c.xor(t12, t5);
+    let t18 = c.xor(u0, t10);
+    let t19 = xnor(c, t12, t7);
+    let t20 = xnor(c, t1, t12);
+    let a2 = c.and(t7, t10);
+    let a3 = c.and(t4, t13);
+    let t21 = c.xor(t8, t17);
+    let a4 = c.and(t8, t16);
+    let a5 = and_sum(c, t17, t18);
+    let a6 = c.and(t11, t19);
+    let a7 = c.and(t20, t13);
+    let a8 = and_sum(c, t12, t15);
+    let a9 = c.and(t20, t9);
+    let t22 = c.xor(a4, a5);
+    let t23 = c.xor(a1, a7);
+    let t24 = xnor(c, a3, a9);
+    let a10 = c.and(t14, t21);
+    let t25 = xnor(c, t22, a6);
+    let t26 = c.xor(t14, t23);
+    let t27 = c.xor(t22, a3);
+    let t28 = c.xor(a8, t24);
+    let t29 = c.xor(a10, t24);
+    let t30 = c.xor(a1, t24);
+    let t31 = c.xor(a2, t25);
+    let t32 = c.xor(t26, t27);
+    let t33 = c.xor(t25, t28);
+    let t34 = c.xor(a4, t29);
+    let t35 = c.xor(t18, t33);
+    let t36 = c.xor(t32, t34);
+    let a11 = and_sum(c, t31, t32);
+    let t37 = c.xor(a11, t35);
+    let t38 = c.xor(t34, a11);
+    let t39 = c.xor(t31, t35);
+    let t40 = c.xor(t38, t33);
+    let a12 = c.and(t34, t37);
+    let a13 = and_sum(c, t38, t39);
+    let t41 = xnor(c, a12, t39);
+    let t42 = c.xor(a13, t32);
+    let t43 = c.xor(a12, t38);
+    let t44 = xnor(c, a12, t16);
+    let t45 = xnor(c, t21, a12);
+    let t46 = c.xor(t42, t16);
+    let t47 = xnor(c, t17, t44);
+    let t48 = c.xor(t25, t41);
+    let t49 = xnor(c, t1, t42);
+    let t50 = c.xor(t15, t42);
+    let a14 = c.and(t41, t42);
+    let a15 = c.and(t43, t36);
+    let t51 = c.xor(t40, a14);
+    let t52 = xnor(c, t18, a15);
+    let t53 = c.xor(t3, t46);
+    let t54 = c.xor(u0, t49);
+    let t55 = c.xor(t8, a15);
+    let t56 = xnor(c, a12, t51);
+    let t57 = c.xor(u0, t51);
+    let t58 = c.xor(t46, t52);
+    let t59 = xnor(c, t21, t52);
+    let t60 = c.xor(t53, t51);
+    let t61 = c.xor(t6, t51);
+    let a16 = c.and(t46, t51);
+    let a17 = c.and(t44, t52);
+    let a18 = c.and(t45, t55);
+    let t62 = c.xor(t12, t56);
+    let t63 = xnor(c, t57, t58);
+    let t64 = c.xor(t15, t56);
+    let t65 = c.xor(t29, a17);
+    let t66 = c.xor(t26, a17);
+    let t67 = c.xor(t60, t50);
+    let t68 = c.xor(t3, t57);
+    let t69 = xnor(c, t59, t60);
+    let t70 = c.xor(t7, t56);
+    let a19 = c.and(t59, t47);
+    let a20 = c.and(t53, t61);
+    let a21 = and_sum(c, t57, t50);
+    let t71 = xnor(c, t15, t62);
+    let t72 = xnor(c, t63, t7);
+    let t73 = c.xor(a19, u5);
+    let t74 = c.xor(t48, t65);
+    let t75 = xnor(c, t63, t15);
+    let t76 = xnor(c, t11, t64);
+    let t77 = c.xor(t56, t69);
+    let t78 = c.xor(a20, t30);
+    let a22 = c.and(t64, t63);
+    let a23 = c.and(t67, t49);
+    let a24 = c.and(t68, t54);
+    let a25 = c.and(t69, t70);
+    let t79 = c.xor(t73, a22);
+    let t80 = c.xor(a16, t74);
+    let t81 = c.xor(a22, t66);
+    let t82 = c.xor(a23, a22);
+    let t83 = c.xor(t73, t74);
+    let t84 = c.xor(t78, a18);
+    let t85 = c.xor(t17, a23);
+    let a26 = c.and(t72, t71);
+    let a27 = c.and(t76, t75);
+    let a28 = c.and(t77, t62);
+    let t86 = c.xor(a26, t79);
+    let t87 = c.xor(t80, t81);
+    let s6 = c.xor(a27, t81);
+    let t88 = c.xor(a24, t80);
+    let t89 = c.xor(a20, t82);
+    let t90 = c.xor(t83, a28);
+    let t91 = c.xor(t83, a27);
+    let t92 = c.xor(t84, t85);
+    let s7 = c.xor(t86, t87);
+    let s5 = c.xor(t82, t88);
+    let s4 = c.xor(a25, t89);
+    let s3 = c.xor(a21, t90);
+    let s2 = xnor(c, t23, t86);
+    let s1 = c.xor(t78, t91);
+    let s0 = c.xor(t86, t92);
+    [s7, s6, s5, s4, s3, s2, s1, s0]
+}
+
+fn xor_word<C: Circuit>(c: &mut C, a: &[C::Wire; 32], b: &[C::Wire; 32]) -> [C::Wire; 32] {
+    core::array::from_fn(|i| c.xor(a[i], b[i]))
+}
+
+/// The paper's PRF is AES-128. AES-256 is the choice for keys that have to
+/// withstand Grover's search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cipher {
+    Aes128,
+    Aes256,
+}
+
+impl Cipher {
+    /// Words of the key.
+    fn key_words(self) -> usize {
+        match self {
+            Cipher::Aes128 => 4,
+            Cipher::Aes256 => 8,
+        }
+    }
+
+    pub fn key_len(self) -> usize {
+        4 * self.key_words()
+    }
+
+    fn rounds(self) -> usize {
+        self.key_words() + 6
+    }
+
+    /// The AND gates of one encryption.
+    pub fn ands(self) -> usize {
+        16 * self.rounds() * SBOX_ANDS
+    }
+
+    /// Whether word `i` of the round keys is the key or needs the S-box. The
+    /// others are sums of two earlier words.
+    fn is_given(self, i: usize) -> bool {
+        i < self.key_words() || i % 4 == 0 && (i % self.key_words() == 0 || self == Cipher::Aes256)
+    }
+
+    /// The given words, in bits.
+    pub fn key_wires(self) -> usize {
+        32 * (0..4 * self.rounds() + 4).filter(|i| self.is_given(*i)).count()
+    }
+
+    /// The AND gates of `key_schedule`.
+    pub fn schedule_ands(self) -> usize {
+        4 * SBOX_ANDS * (self.key_wires() / 32 - self.key_words())
+    }
+}
+
+/// The given words of the round keys. Bit `b` of byte `i` is wire `8 i + b`.
+pub fn key_schedule<C: Circuit>(c: &mut C, cipher: Cipher, key: &[C::Wire]) -> Vec<C::Wire> {
+    let nk = cipher.key_words();
+    let mut out = key.to_vec();
+    let mut w: Vec<[C::Wire; 32]> = (0..nk).map(|i| core::array::from_fn(|j| key[32 * i + j])).collect();
+    let mut rcon = 1u32;
+    for i in nk..4 * cipher.rounds() + 4 {
+        let last = w[i - 1];
+        if !cipher.is_given(i) {
+            w.push(xor_word(c, &w[i - nk], &last));
+            continue;
+        }
+        // SubWord, after RotWord for the words that also get a round constant.
+        let rotate = i % nk == 0;
+        let mut t = last;
+        for byte in 0..4 {
+            let from = 8 * ((byte + rotate as usize) % 4);
+            let y = sbox(c, core::array::from_fn(|b| last[from + b]));
+            t[8 * byte..8 * byte + 8].copy_from_slice(&y);
+        }
+        if rotate {
+            for b in 0..8 {
+                if rcon >> b & 1 == 1 {
+                    t[b] = c.not(t[b]);
+                }
+            }
+            rcon = (rcon << 1) ^ (rcon >> 7) * 0x11b;
+        }
+        let word = xor_word(c, &w[i - nk], &t);
+        out.extend_from_slice(&word);
+        w.push(word);
+    }
+    out
+}
+
+/// All words of the round keys from `key_schedule`'s output.
+fn round_keys<C: Circuit>(c: &mut C, cipher: Cipher, key: &[C::Wire]) -> Vec<[C::Wire; 32]> {
+    let nk = cipher.key_words();
+    let mut w: Vec<[C::Wire; 32]> = Vec::new();
+    let mut given = key.chunks_exact(32);
+    for i in 0..4 * cipher.rounds() + 4 {
+        let next = if cipher.is_given(i) { given.next().unwrap().try_into().unwrap() } else { xor_word(c, &w[i - nk], &w[i - 1]) };
+        w.push(next);
+    }
+    w
+}
+
+/// Encrypts each block of 128 wires after the first `cipher.key_wires()`, which
+/// are the output of `key_schedule`.
+pub fn encrypt<C: Circuit>(c: &mut C, cipher: Cipher, inputs: &[C::Wire]) -> Vec<C::Wire> {
+    let (key, blocks) = inputs.split_at(cipher.key_wires());
+    let w = round_keys(c, cipher, key);
+    blocks.chunks_exact(128).flat_map(|x| encrypt_block(c, &w, x)).collect()
+}
+
+fn encrypt_block<C: Circuit>(c: &mut C, w: &[[C::Wire; 32]], x: &[C::Wire]) -> Vec<C::Wire> {
+    let rounds = w.len() / 4 - 1;
+    let mut s: Vec<C::Wire> = (0..128).map(|i| c.xor(x[i], w[i / 32][i % 32])).collect();
+    for round in 1..rounds + 1 {
+        let mut t = s.clone();
+        for i in 0..16 {
+            // SubBytes on the byte that ShiftRows moves to place `i`.
+            let from = 8 * crate::aes::shifted(i);
+            let y = sbox(c, core::array::from_fn(|b| s[from + b]));
+            t[8 * i..8 * i + 8].copy_from_slice(&y);
+        }
+        if round < rounds {
+            for col in 0..4 {
+                let a: [[C::Wire; 8]; 4] = core::array::from_fn(|r| core::array::from_fn(|b| t[32 * col + 8 * r + b]));
+                for r in 0..4 {
+                    let (next, two, three) = (a[(r + 1) % 4], a[(r + 2) % 4], a[(r + 3) % 4]);
+                    let sum: [C::Wire; 8] = core::array::from_fn(|b| c.xor(a[r][b], next[b]));
+                    for b in 0..8 {
+                        // 2 (a_r + a_{r+1}) + a_{r+1} + a_{r+2} + a_{r+3}
+                        let mut v = c.xor(next[b], two[b]);
+                        v = c.xor(v, three[b]);
+                        if b > 0 {
+                            v = c.xor(v, sum[b - 1]);
+                        }
+                        if b == 0 || b == 1 || b == 3 || b == 4 {
+                            v = c.xor(v, sum[7]);
+                        }
+                        t[32 * col + 8 * r + b] = v;
+                    }
+                }
+            }
+        }
+        for i in 0..128 {
+            s[i] = c.xor(t[i], w[4 * round + i / 32][i % 32]);
+        }
+    }
+    s
+}
+
+/// Addition modulo 2^32 with 31 AND gates.
+fn add32<C: Circuit>(c: &mut C, a: &[C::Wire; 32], b: &[C::Wire; 32]) -> [C::Wire; 32] {
+    let mut out = *a;
+    out[0] = c.xor(a[0], b[0]);
+    let mut carry = c.and(a[0], b[0]);
+    for i in 1..32 {
+        let x = c.xor(a[i], carry);
+        let y = c.xor(b[i], carry);
+        out[i] = c.xor(x, b[i]);
+        if i < 31 {
+            let t = c.and(x, y);
+            carry = c.xor(t, carry);
+        }
+    }
+    out
+}
+
+/// The sum of three rotations of a word, the last of which may be a shift.
+fn sigma<C: Circuit>(c: &mut C, a: &[C::Wire; 32], r: [usize; 3], shift: bool) -> [C::Wire; 32] {
+    core::array::from_fn(|i| {
+        let t = c.xor(a[(i + r[0]) % 32], a[(i + r[1]) % 32]);
+        if shift && i + r[2] >= 32 { t } else { c.xor(t, a[(i + r[2]) % 32]) }
+    })
+}
+
+fn constant<C: Circuit>(c: &mut C, zero: C::Wire, v: u32) -> [C::Wire; 32] {
+    core::array::from_fn(|i| if v >> i & 1 == 1 { c.not(zero) } else { zero })
+}
+
+/// SHA-256 of a message of whole words and at most 52 bytes, one compression. `zero` is a wire that
+/// holds 0. Bit `b` of byte `i` is wire `8 i + b`, for the message and the hash.
+pub fn sha256_block<C: Circuit>(c: &mut C, message: &[C::Wire], zero: C::Wire) -> Vec<C::Wire> {
+    // Words are big endian, so byte `i` of a word holds bits 24 - 8 i and up.
+    let mut w: Vec<[C::Wire; 32]> =
+        (0..message.len() / 32).map(|i| core::array::from_fn(|j| message[32 * i + 8 * (3 - j / 8) + j % 8])).collect();
+    w.push(constant(c, zero, 0x8000_0000));
+    while w.len() < 15 {
+        w.push([zero; 32]);
+    }
+    w.push(constant(c, zero, message.len() as u32));
+    for i in 16..64 {
+        let s0 = sigma(c, &w[i - 15], [7, 18, 3], true);
+        let s1 = sigma(c, &w[i - 2], [17, 19, 10], true);
+        let t = add32(c, &w[i - 16], &s0);
+        let t = add32(c, &t, &w[i - 7]);
+        w.push(add32(c, &t, &s1));
+    }
+    let start: [[C::Wire; 32]; 8] = core::array::from_fn(|i| constant(c, zero, crate::sha256::IV[i]));
+    let mut s = start;
+    for i in 0..64 {
+        let [a, b, cc, d, e, f, g, h] = s;
+        let s1 = sigma(c, &e, [6, 11, 25], false);
+        let ch: [C::Wire; 32] = core::array::from_fn(|j| {
+            let t = c.xor(f[j], g[j]);
+            let t = c.and(e[j], t);
+            c.xor(t, g[j])
+        });
+        let k = constant(c, zero, crate::sha256::K[i]);
+        let t = add32(c, &h, &s1);
+        let t = add32(c, &t, &ch);
+        let t = add32(c, &t, &k);
+        let t1 = add32(c, &t, &w[i]);
+        let s0 = sigma(c, &a, [2, 13, 22], false);
+        let maj: [C::Wire; 32] = core::array::from_fn(|j| {
+            let x = c.xor(a[j], b[j]);
+            let y = c.xor(a[j], cc[j]);
+            let t = c.and(x, y);
+            c.xor(t, a[j])
+        });
+        let t2 = add32(c, &s0, &maj);
+        s = [add32(c, &t1, &t2), a, b, cc, add32(c, &d, &t1), e, f, g];
+    }
+    let mut out = vec![zero; 256];
+    for i in 0..8 {
+        let v = add32(c, &start[i], &s[i]);
+        for j in 0..32 {
+            out[32 * i + 8 * (3 - j / 8) + j % 8] = v[j];
+        }
+    }
+    out
+}

@@ -1,0 +1,90 @@
+use crate::aesop::{Msg10, Msg11, Msg3, Msg4, Msg5, Msg6, Msg7, Msg8, Msg9};
+use crate::cascade;
+use crate::ksf::KsfParams;
+use crate::opaque::{self, Identities, ServerSetup};
+use crate::opaque_cascade::{self as oc, LoginClient, LoginServer};
+use crate::{aesop, dh_oprf, rng};
+
+const KSF: KsfParams = KsfParams::insecure_for_testing();
+
+/// Runs messages 2 to 11 between a cascade client and server, as bytes.
+fn middle(c: &mut cascade::Client, s: &mut cascade::Server, second: &cascade::Second) -> Option<Msg11> {
+    let m3 = c.msg3(&cascade::Second::from_bytes(&second.to_bytes())?)?;
+    let m4 = s.msg4(&Msg3::from_bytes_for(&m3.to_bytes(), &cascade::PARAMS)?)?;
+    let m5 = c.msg5(&Msg4::from_bytes_for(&m4.to_bytes(), &cascade::PARAMS, false)?)?;
+    let m6 = s.msg6(&Msg5::from_bytes_for(&m5.to_bytes(), &cascade::PARAMS)?)?;
+    let m7 = c.msg7(&Msg6::from_bytes_for(&m6.to_bytes(), &cascade::PARAMS)?)?;
+    let m8 = s.msg8(&Msg7::from_bytes_for(&m7.to_bytes(), &cascade::PARAMS)?)?;
+    let m9 = c.msg9(Msg8::from_bytes_for(&m8.to_bytes(), &cascade::PARAMS, false)?)?;
+    let m10 = s.msg10(&Msg9::from_bytes_for(&m9.to_bytes(), &cascade::PARAMS)?)?;
+    let m11 = c.msg11(&Msg10::from_bytes_for(&m10.to_bytes(), &cascade::PARAMS)?)?;
+    Msg11::from_bytes_for(&m11.to_bytes(), &cascade::PARAMS)
+}
+
+fn register(setup: &ServerSetup, id: &[u8], pw: &[u8]) -> Option<(opaque::RegistrationRecord, [u8; 64])> {
+    let (mut c, ke1) = LoginClient::start(pw, KSF)?;
+    let (mut s, second) = LoginServer::start(setup, id, &oc::KE1::from_bytes(&ke1.to_bytes())?)?;
+    let m11 = middle(&mut c.oprf, &mut s.oprf, &second)?;
+    let m12 = oc::RegistrationMsg12::from_bytes(&s.registration_msg12(setup, &m11)?.to_bytes())?;
+    c.registration_finish(&m12, Identities::default())
+}
+
+fn login(setup: &ServerSetup, rec: &opaque::RegistrationRecord, id: &[u8], pw: &[u8]) -> Option<([u8; 64], [u8; 64], [u8; 64], usize)> {
+    let (mut c, ke1) = LoginClient::start(pw, KSF)?;
+    let ke1_bytes = ke1.to_bytes();
+    let (mut s, second) = LoginServer::start(setup, id, &oc::KE1::from_bytes(&ke1_bytes)?)?;
+    let m11 = middle(&mut c.oprf, &mut s.oprf, &second)?;
+    let (sst, ke2) = s.ke2(setup, rec, &m11, Identities::default())?;
+    let ke2_bytes = ke2.to_bytes();
+    let (ke3, res) = c.finish(&oc::KE2::from_bytes(&ke2_bytes)?, Identities::default())?;
+    let server_key = opaque::login_finish_server(sst, &opaque::KE3::from_bytes(&ke3.to_bytes())?)?;
+    Some((res.session_key, server_key, res.export_key, ke1_bytes.len() + ke2_bytes.len()))
+}
+
+pub fn run(check: &mut dyn FnMut(&str, bool)) {
+    let seed: [u8; 64] = rng::bytes();
+    let keys = cascade::derive_keys(&seed, b"dave").unwrap();
+    let start = std::time::Instant::now();
+    let (out, sizes) = cascade::run_local(&keys, b"cascade password");
+    let ms = start.elapsed().as_millis();
+    println!("     cascade OPRF bytes per message: {:?}, total {} ({} ms, both parties)", sizes, sizes.iter().sum::<usize>(), ms);
+    check("cascade oblivious evaluation equals the PRF", out.is_some() && out == cascade::eval(&keys, b"cascade password"));
+    // Two 33-byte DH elements, plus a tag and two lengths on each of the two
+    // messages they ride on: 66 + 18 bytes over AESOP alone.
+    check("cascade adds 84 bytes and no message to AESOP", sizes.len() == aesop::MESSAGES && sizes.iter().sum::<usize>() == aesop::run_batch(cascade::PARAMS, &keys.aesop, &[b"x"], None).1.iter().sum::<usize>() + 84);
+
+    // Each stage is load-bearing: with either key wrong, the output is wrong.
+    // So an attacker must recover both keys to evaluate offline, and a leak
+    // of AESOP's input gives D, which is useless without the DH key.
+    let other = cascade::derive_keys(&seed, b"erin").unwrap();
+    let real = cascade::eval(&keys, b"pw").unwrap();
+    check("cascade output needs the right DH key", cascade::eval_split(&other.dh, &keys.aesop, b"pw").unwrap() != real);
+    check("cascade output needs the right AESOP key", cascade::eval_split(&keys.dh, &other.aesop, b"pw").unwrap() != real);
+    check("cascade AESOP input is D, not a public function of the password", dh_oprf::eval(&keys.dh, b"pw") != dh_oprf::eval(&other.dh, b"pw"));
+
+    // A client cannot downgrade AESOP's parameters.
+    let (_, mut weak) = cascade::Client::start(b"pw").unwrap();
+    weak.aesop.params = crate::aesop_prep::Params::PAPER;
+    check("cascade server refuses weaker AESOP parameters", cascade::Server::start(&keys, &weak).is_none());
+
+    // A server that answers the DH stage with another key makes the output
+    // wrong; the DH stage is not verifiable (RFC 9497 mode 0).
+    let (mut c, first) = cascade::Client::start(b"pw").unwrap();
+    let (mut s, mut second) = cascade::Server::start(&keys, &first).unwrap();
+    second.dh = dh_oprf::blind_evaluate(&other.dh, &first.dh).unwrap();
+    let m11 = middle(&mut c, &mut s, &second).unwrap();
+    let m12 = s.msg12(&m11).unwrap();
+    check("cascade wrong DH answer gives a wrong output", c.finish(&m12) != Some(real));
+
+    // Registration and login.
+    let setup = ServerSetup::generate();
+    let reg = register(&setup, b"dave", b"cascade password");
+    check("cascade opaque registration", reg.is_some());
+    let Some((rec, export)) = reg else { return };
+    let ok = login(&setup, &rec, b"dave", b"cascade password");
+    check("cascade opaque login agrees on a session key", matches!(ok, Some((c, s, _, _)) if c == s));
+    check("cascade opaque export key matches registration", matches!(ok, Some((_, _, e, _)) if e == export));
+    check("cascade opaque wrong password fails", login(&setup, &rec, b"dave", b"cascade passworc").is_none());
+    let fake = opaque::fake_record(&setup, b"nobody");
+    check("cascade opaque fake record login fails", login(&setup, &fake, b"nobody", b"guess").is_none());
+}

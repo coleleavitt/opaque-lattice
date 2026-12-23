@@ -13,7 +13,7 @@ pub const EK_LEN: usize = 1184;
 pub const DK_LEN: usize = 2400;
 pub const CT_LEN: usize = 1088;
 
-const Q: u32 = 3329;
+pub const Q: u32 = 3329;
 const K: usize = 3;
 const POLY_LEN: usize = 384;
 const T_LEN: usize = K * POLY_LEN;
@@ -21,10 +21,10 @@ const DU: usize = 10;
 const DV: usize = 4;
 const U_LEN: usize = K * 32 * DU;
 
-type Poly = [u32; 256];
+pub type Poly = [u32; 256];
 type PolyVec = [Poly; K];
 
-const ZERO: Poly = [0u32; 256];
+pub const ZERO: Poly = [0u32; 256];
 
 /// `17^bitrev7(i) mod Q`.
 const ZETAS: [u32; 128] = [
@@ -39,7 +39,7 @@ const ZETAS: [u32; 128] = [
 ];
 
 /// `17^(2 * bitrev7(i) + 1) mod Q`.
-const GAMMAS: [u32; 128] = [
+pub const GAMMAS: [u32; 128] = [
     17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
     1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
     1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
@@ -51,32 +51,32 @@ const GAMMAS: [u32; 128] = [
 ];
 
 /// `a mod Q`, for `a < 2 * Q`.
-fn reduce_once(a: u32) -> u32 {
+pub fn reduce_once(a: u32) -> u32 {
     let t = a.wrapping_sub(Q);
     t.wrapping_add(Q & 0u32.wrapping_sub(t >> 31))
 }
 
 /// `a mod Q`, for any `a`. The estimated quotient is at most one too small.
-fn reduce(a: u32) -> u32 {
+pub fn reduce(a: u32) -> u32 {
     let quotient = ((a as u64 * 20642678) >> 36) as u32;
     reduce_once(a - quotient * Q)
 }
 
 /// Sets `a` to `a + b`.
-fn add(a: &mut Poly, b: &Poly) {
+pub fn add(a: &mut Poly, b: &Poly) {
     for i in 0..256 {
         a[i] = reduce_once(a[i] + b[i]);
     }
 }
 
 /// Sets `a` to `a - b`.
-fn sub(a: &mut Poly, b: &Poly) {
+pub fn sub(a: &mut Poly, b: &Poly) {
     for i in 0..256 {
         a[i] = reduce_once(a[i] + Q - b[i]);
     }
 }
 
-fn ntt(f: &mut Poly) {
+pub fn ntt(f: &mut Poly) {
     let mut k = 1;
     let mut len = 128;
     while len >= 2 {
@@ -96,7 +96,7 @@ fn ntt(f: &mut Poly) {
     }
 }
 
-fn inverse_ntt(f: &mut Poly) {
+pub fn inverse_ntt(f: &mut Poly) {
     let mut k = 127;
     let mut len = 2;
     while len <= 128 {
@@ -137,7 +137,7 @@ fn dot(a: &PolyVec, b: &PolyVec, r: &mut Poly) {
 }
 
 /// Packs the low `d` bits of each coefficient into `out`, of `32 * d` bytes.
-fn encode(f: &Poly, d: usize, out: &mut [u8]) {
+pub fn encode(f: &Poly, d: usize, out: &mut [u8]) {
     let mut acc = 0u32;
     let mut bits = 0;
     let mut n = 0;
@@ -153,7 +153,7 @@ fn encode(f: &Poly, d: usize, out: &mut [u8]) {
     }
 }
 
-fn decode(data: &[u8], d: usize, f: &mut Poly) {
+pub fn decode(data: &[u8], d: usize, f: &mut Poly) {
     let mut acc = 0u32;
     let mut bits = 0;
     let mut n = 0;
@@ -171,14 +171,14 @@ fn decode(data: &[u8], d: usize, f: &mut Poly) {
 
 /// Sets each `x` to `round(2^d * x / Q) mod 2^d`. The multiplication gives the exact
 /// quotient for the numerators that occur, which are below `2^23`.
-fn compress(f: &mut Poly, d: usize) {
+pub fn compress(f: &mut Poly, d: usize) {
     for x in f.iter_mut() {
         let numerator = ((*x << d) + Q / 2) as u64;
         *x = ((numerator * 20642679) >> 36) as u32 & ((1u32 << d) - 1);
     }
 }
 
-fn decompress(f: &mut Poly, d: usize) {
+pub fn decompress(f: &mut Poly, d: usize) {
     for x in f.iter_mut() {
         *x = (*x * Q + (1u32 << (d - 1))) >> d;
     }
@@ -206,7 +206,7 @@ fn sample_uniform(mut next_block: impl FnMut(&mut [u8; 168])) -> Poly {
     f
 }
 
-fn sample_ntt(rho: &[u8; 32], first: usize, second: usize) -> Poly {
+pub fn sample_ntt(rho: &[u8; 32], first: usize, second: usize) -> Poly {
     let mut xof = Sponge::shake128();
     xof.absorb(rho);
     xof.absorb(&[first as u8, second as u8]);
@@ -223,7 +223,7 @@ fn matrix_row(rho: &[u8; 32], i: usize, transpose: bool) -> PolyVec {
 }
 
 /// The centered binomial distribution with eta = 2, from `PRF(seed, nonce)`.
-fn sample_noise(seed: &[u8; 32], nonce: usize, f: &mut Poly) {
+pub fn sample_noise(seed: &[u8; 32], nonce: usize, f: &mut Poly) {
     let mut prf = Sponge::shake256();
     prf.absorb(seed);
     prf.absorb(&[nonce as u8]);

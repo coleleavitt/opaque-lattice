@@ -1,0 +1,822 @@
+//! AESOP: known answers of the authors' implementation for the base OT, honest
+//! runs of every layer, and cheating parties.
+
+use crate::aesop_ot::{self as ot4, rijndael256};
+use crate::aesop_circuit::{self as circuit, Cipher, Circuit};
+use crate::aesop_cot::{self as cot, Trees};
+use crate::aesop_garble as garble;
+use crate::aesop_zk as zk;
+use crate::aesop_prep::{self as prep, Material, Params, Party, Prep, Share};
+use crate::sha256::sha256;
+use crate::{aesop, gf128, hex, keccak, rng, shake_block};
+
+/// The fixtures of `emp-ot` derive all their inputs from labels.
+fn derive(label: &str, out: &mut [u8]) {
+    let mut s = keccak::Sponge::shake256();
+    s.absorb(b"aesop:ot4:fixture:");
+    s.absorb(label.as_bytes());
+    s.squeeze(out);
+}
+
+fn derive32(label: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    derive(label, &mut out);
+    out
+}
+
+/// Runs the OT on the inputs of a digest transcript of `ot4_fixtures.json` and
+/// returns the hex SHA3-256 of the request, the reply and the outputs.
+fn ot4_transcript(label: &str, m: usize) -> [String; 3] {
+    let mut sid = [0u8; 16];
+    derive(&format!("{label}-sid"), &mut sid);
+    let mut choices = vec![0u8; m];
+    derive(&format!("{label}-choices"), &mut choices);
+    for c in choices.iter_mut() {
+        *c %= 4;
+    }
+    let four = |what: &str, i: usize| -> ot4::Table { core::array::from_fn(|a| derive32(&format!("{label}-{what}-{i}-{a}"))) };
+    let randomness: Vec<[[u8; 32]; 2]> =
+        (1..m + 1).map(|i| [derive32(&format!("{label}-anchor-{i}")), derive32(&format!("{label}-noise-{i}"))]).collect();
+    let tables: Vec<ot4::Table> = (1..m + 1).map(|i| four("table", i)).collect();
+    let coins: Vec<ot4::Table> = (1..m + 1).map(|i| four("coins", i)).collect();
+    let (state, request) = ot4::receiver_request_from(&sid, &choices, &randomness);
+    let reply = ot4::sender_reply_from(&sid, &request, &tables, &coins).unwrap();
+    let outputs = ot4::receiver_finish(state, &reply).unwrap();
+    let mut data: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (r, z) in &request.entries {
+        data[0].extend_from_slice(r);
+        data[0].extend_from_slice(z);
+    }
+    for c in &reply.cts {
+        for a in 0..4 {
+            data[1].extend_from_slice(&c[a]);
+        }
+    }
+    for o in &outputs {
+        data[2].extend_from_slice(o);
+    }
+    data.map(|d| hex::encode(&keccak::sha3_256(&d)))
+}
+
+fn base_ot(check: &mut dyn FnMut(&str, bool)) {
+    let bytes = |s: &str| -> [u8; 32] { hex::decode(s).try_into().unwrap() };
+    let inverse = rijndael256::inverse_sbox();
+    let vectors = [
+        // Bouncy Castle's RijndaelTest, vector 21.
+        (
+            "2b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfe",
+            "3243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c8",
+            "a49406115dfb30a40418aafa4869b7c6a886ff31602a7dd19c889dc64f7e4e7a",
+        ),
+        // The Design of Rijndael, appendix B.3.
+        (
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "c6227e7740b7e53b5cb77865278eab0726f62366d9aabad908936123a1fc8af3",
+        ),
+    ];
+    for (key, plain, cipher) in vectors {
+        check("aesop rijndael-256 encrypt vector", rijndael256::encrypt(&bytes(key), &bytes(plain)) == bytes(cipher));
+        check("aesop rijndael-256 decrypt vector", rijndael256::decrypt_public(&inverse, &bytes(key), &bytes(cipher)) == bytes(plain));
+    }
+    check(
+        "aesop base OT matches emp-ot, 7 instances",
+        ot4_transcript("seven-instances", 7)
+            == [
+                "50a71b7a0520972006eacb984b9468488a4c685d04ee9ccbef2c3579a3faddfa",
+                "01717829025244f757e8f00fb68ab037ce05363e35de4e2f1d91bdd2ed4840b7",
+                "030643c0944b0be8b5b7066c6813ebab11e2300415b3fd50ea619293ea511b6f",
+            ],
+    );
+    check(
+        "aesop base OT matches emp-ot, one full set of 64",
+        ot4_transcript("one-bootstrap", 64)
+            == [
+                "e9eed51ba47baf2190e61037c25a3c915402a6e84f2cf72310dca10b7e1c34cd",
+                "9fc97631864af9e6e4c401039c449ef1a2e41efacf54b65635208c79165b3e5d",
+                "e7e50a1e251cd12b500c051d432f3560d5b669428b2c0a4ec298cde60dd392eb",
+            ],
+    );
+    let (_, mut request) = ot4::receiver_request(&[7u8; 16], &[2]);
+    request.entries[0].0[0] = 0xff;
+    request.entries[0].0[1] |= 0x0f;
+    check("aesop base OT refuses an offset that is not reduced", ot4::sender_reply(&[7u8; 16], &request, &[[[0u8; 32]; 4]]).is_none());
+}
+
+fn primitives(check: &mut dyn FnMut(&str, bool)) {
+    let mut input = Vec::new();
+    for w in [9u64, 1, 2, 3, 4, 5, 6, 7, 8] {
+        input.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut expect = [0u8; 168];
+    keccak::shake128(&input, &mut expect);
+    let out = shake_block::hash(9, &[1, 2, 3, 4], 6 << 64 | 5, &[7, 8]);
+    let same = (0..shake_block::OUTPUT_WORDS).all(|i| out[i].to_le_bytes() == expect[8 * i..8 * i + 8]);
+    check("aesop hash is SHAKE128", same);
+
+    // Multiplication bit by bit.
+    let slow = |a: u128, b: u128| {
+        let mut r = 0u128;
+        for i in (0..128).rev() {
+            r = (r << 1) ^ (if r >> 127 == 1 { 0x87 } else { 0 });
+            if b >> i & 1 == 1 {
+                r ^= a;
+            }
+        }
+        r
+    };
+    let mut same = slow(1, u128::MAX) == u128::MAX && gf128::mul(u128::MAX, u128::MAX) == slow(u128::MAX, u128::MAX);
+    let mut rows = [0u128; 128];
+    for i in 0..128 {
+        let (a, b) = (u128::from_le_bytes(rng::bytes()), u128::from_le_bytes(rng::bytes()));
+        rows[i] = a;
+        same &= gf128::mul(a, b) == slow(a, b);
+    }
+    let powers: Vec<u128> = (0..128).map(|i| 1u128 << i).collect();
+    check("aesop GF(2^128) product", same && gf128::pack(&rows) == gf128::dot(&rows, &powers));
+}
+
+/// Wires in the clear. Counts the AND gates.
+struct Plain(usize);
+
+impl Circuit for Plain {
+    type Wire = u8;
+    fn xor(&mut self, a: u8, b: u8) -> u8 { a ^ b }
+    fn not(&mut self, a: u8) -> u8 { a ^ 1 }
+    fn and(&mut self, a: u8, b: u8) -> u8 {
+        self.0 += 1;
+        a & b
+    }
+}
+
+/// Wires as linear forms: bits 0 to 7 are the S-box's inputs and bit `8 + k` is
+/// the output of AND gate `k`. Records the right inputs.
+struct Forms(Vec<u64>);
+
+impl Circuit for Forms {
+    type Wire = u64;
+    fn xor(&mut self, a: u64, b: u64) -> u64 { a ^ b }
+    fn not(&mut self, a: u64) -> u64 { a }
+    fn and(&mut self, _: u64, b: u64) -> u64 {
+        self.0.push(b);
+        1 << (7 + self.0.len())
+    }
+}
+
+fn to_bits(b: &[u8]) -> Vec<u8> {
+    (0..8 * b.len()).map(|i| b[i / 8] >> (i % 8) & 1).collect()
+}
+
+fn from_bits(b: &[u8]) -> Vec<u8> {
+    b.chunks(8).map(|c| c.iter().enumerate().map(|(i, v)| v << i).sum()).collect()
+}
+
+const PAPER: Params = Params::PAPER;
+/// The AND gates and key wires of the paper's circuit.
+const ANDS: usize = 4480;
+const KEY_WIRES: usize = 448;
+
+/// AES in the clear, with the circuit.
+fn aes_plain(cipher: Cipher, key: &[u8], x: &[u8]) -> Vec<u8> {
+    let mut c = Plain(0);
+    let mut wires = circuit::key_schedule(&mut c, cipher, &to_bits(key));
+    let schedule = c.0;
+    let key_wires = wires.len();
+    wires.extend(to_bits(x));
+    let out = circuit::encrypt(&mut c, cipher, &wires);
+    assert!(key_wires == cipher.key_wires() && schedule == cipher.schedule_ands() && c.0 - schedule == x.len() / 16 * cipher.ands());
+    from_bits(&out)
+}
+
+fn circuits(check: &mut dyn FnMut(&str, bool)) {
+    let mut same = true;
+    for i in 0..16 {
+        let mut s: [u8; 16] = core::array::from_fn(|j| (16 * i + j) as u8);
+        let expect: Vec<u8> = s.iter().flat_map(|v| circuit::sbox(&mut Plain(0), core::array::from_fn(|b| v >> b & 1))).collect();
+        crate::aes::sub_bytes(&mut s);
+        same &= from_bits(&expect) == s;
+    }
+    check("aesop 28-AND S-box equals the S-box", same);
+    let mut forms = Forms(Vec::new());
+    circuit::sbox(&mut forms, core::array::from_fn(|i| 1 << i));
+    let mut sums = [0u64; 7];
+    let mut seen = 0u32;
+    for k in 0..28 {
+        sums[circuit::SLOT[k] / 4] ^= forms.0[k];
+        seen |= 1 << circuit::SLOT[k];
+    }
+    check("aesop S-box: right inputs of each block sum to zero", forms.0.len() == 28 && sums == [0; 7] && seen == (1 << 28) - 1);
+    // FIPS 197, appendices B and C.1.
+    let h = |s: &str| hex::decode(s);
+    check(
+        "aesop AES-128 circuit, FIPS 197 C.1",
+        aes_plain(Cipher::Aes128, &h("000102030405060708090a0b0c0d0e0f"), &h("00112233445566778899aabbccddeeff")) == h("69c4e0d86a7b0430d8cdb78070b4c55a"),
+    );
+    check(
+        "aesop AES-128 circuit, FIPS 197 B",
+        aes_plain(Cipher::Aes128, &h("2b7e151628aed2a6abf7158809cf4f3c"), &h("3243f6a8885a308d313198a2e0370734")) == h("3925841d02dc09fbdc118597196a0b32"),
+    );
+    check(
+        "aesop AES-256 circuit, FIPS 197 C.3",
+        aes_plain(Cipher::Aes256, &h("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), &h("00112233445566778899aabbccddeeff"))
+            == h("8ea2b7ca516745bfeafc49904b496089"),
+    );
+    let sizes = [Cipher::Aes128, Cipher::Aes256].map(|c| (c.ands(), c.schedule_ands(), c.key_wires()));
+    check("aesop circuit sizes", sizes == [(ANDS, 1120, KEY_WIRES), (6272, 1456, 672)]);
+    // FIPS 180-4's examples.
+    check("sha256 abc", hex::encode(&sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    check("sha256 empty", hex::encode(&sha256(b"")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    check(
+        "sha256 two blocks",
+        hex::encode(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+            == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    );
+    let message: [u8; 32] = rng::bytes();
+    let mut c = Plain(0);
+    let out = circuit::sha256_block(&mut c, &to_bits(&message), 0);
+    check("aesop SHA-256 circuit equals SHA-256", from_bits(&out) == sha256(&message) && c.0 == circuit::SHA256_ANDS);
+    let message: [u8; 48] = rng::bytes();
+    check("aesop SHA-256 circuit, 48 bytes", from_bits(&circuit::sha256_block(&mut c, &to_bits(&message), 0)) == sha256(&message));
+    let bucket = |count: usize, statistical: usize| Params { count, statistical, ..PAPER }.bucket();
+    // The paper changes from 4 to 3 at 128 evaluations.
+    check("aesop bucket sizes", [bucket(1, 40), bucket(64, 40), bucket(128, 40), bucket(1, 64)] == [4, 4, 3, 6]);
+}
+
+/// Trees for `delta` with the level sums handed over directly.
+fn dealt_trees(sid: &cot::Sid, instance: u64, delta: u128) -> (Trees, Trees) {
+    let (whole, sums, check) = Trees::generate(sid, instance);
+    let chosen: Vec<[u8; 32]> =
+        cot::base_tables(&sums).iter().zip(cot::base_choices(delta)).map(|(t, c)| t[c as usize]).collect();
+    let punctured = Trees::puncture(sid, instance, delta, &cot::sums_from_base(&chosen), &check).unwrap();
+    (whole, punctured)
+}
+
+fn cheating_extend(trees: &mut Trees, sid: &cot::Sid, bind: &[u8; 32], n: usize, guess: usize) -> cot::Extension {
+    let words = (n + cot::EXTRA) / 64;
+    let mut planes = Vec::new();
+    let mut u = Vec::new();
+    let mut corrections = Vec::new();
+    let error: Vec<u64> = (0..words).map(|_| u64::from_le_bytes(rng::bytes())).collect();
+    for tree in 0..cot::TREES {
+        let (total, p) = trees.expand(sid, tree, words, None);
+        planes.extend(p);
+        if tree == 0 {
+            u = total;
+        } else {
+            for i in 0..words {
+                corrections.push(total[i] ^ u[i] ^ if tree == 3 { error[i] } else { 0 });
+            }
+        }
+    }
+    let chi = cot::challenge(sid, 0, bind, &corrections, n / 128);
+    let sum = cot::combine(&u, &chi);
+    let mut h = cot::compare_hasher(sid, 0, 0, sum);
+    for i in 0..128 {
+        let shift = if i / 8 == 3 && guess >> (i % 8) & 1 == 1 { cot::combine(&error, &chi) } else { 0 };
+        h.absorb(&(cot::combine(&planes[i], &chi) ^ shift).to_le_bytes());
+    }
+    let mut digest = [0u8; 32];
+    h.squeeze(&mut digest);
+    cot::Extension { corrections, sum, digest }
+}
+
+fn correlated_ot(check: &mut dyn FnMut(&str, bool)) {
+    let sid = [5u64, 6, 7, 8];
+    let bind = [3u8; 32];
+    let n = 1280;
+    let delta = u128::from_le_bytes(rng::bytes()) & !1;
+    let (mut whole, mut punctured) = dealt_trees(&sid, 0, delta);
+    let mut good = true;
+    let mut ones = 0;
+    for _ in 0..2 {
+        let (cots, msg) = whole.extend(&sid, &bind, n);
+        let keys = punctured.extend_check(&sid, &bind, delta, n, &msg).unwrap();
+        for i in 0..n {
+            good &= cots.tags[i] == keys.keys[i] ^ cot::mask(cots.bits[i] as u128) & delta;
+            ones += cots.bits[i] as usize;
+        }
+        good &= cots.lsb == keys.lsb;
+    }
+    check("aesop COT: tag = key + bit * delta, and even delta shows", good && ones > n - 200 && ones < n + 200);
+
+    let odd = delta | 1;
+    let (mut whole, mut punctured) = dealt_trees(&sid, 0, odd);
+    let (cots, msg) = whole.extend(&sid, &bind, n);
+    let keys = punctured.extend_check(&sid, &bind, odd, n, &msg).unwrap();
+    check("aesop COT: an odd delta where an even one is due is seen", cots.lsb != keys.lsb);
+    check("aesop COT: only an odd delta gives the sum over even leaves", whole.even_sum(&sid) == punctured.even_sum(&sid));
+    let (whole, punctured) = dealt_trees(&sid, 1, delta);
+    check("aesop COT: an even delta where an odd one is due is seen", whole.even_sum(&sid) != punctured.even_sum(&sid));
+
+    // A wrong level sum for one side of one level. The receiver of the base OT
+    // sees it if and only if its path takes the other side: Fig. 1's guess at
+    // one bit of delta, which is right with probability 1/2.
+    let (_, sums, tree_check) = Trees::generate(&sid, 0);
+    let mut tables = cot::base_tables(&sums);
+    tables[0][0][0] ^= 1;
+    tables[0][1][0] ^= 1;
+    let mut as_expected = true;
+    for top in 0..2u128 {
+        let d = (delta & !(1 << 7)) | top << 7;
+        let chosen: Vec<[u8; 32]> = tables.iter().zip(cot::base_choices(d)).map(|(t, c)| t[c as usize]).collect();
+        let got = Trees::puncture(&sid, 0, d, &cot::sums_from_base(&chosen), &tree_check);
+        as_expected &= got.is_none() == (top == 1);
+    }
+    check("aesop COT: a wrong base OT entry is one guess at a bit of delta", as_expected);
+
+    // A cheating sender uses other bits u in tree 3 and answers the check as if
+    // delta's byte there were `guess`. It passes if and only if the guess is
+    // right, so with probability 2^-8.
+    let byte = (delta >> 24 & 255) as usize;
+    let mut as_expected = true;
+    for guess in [byte, byte ^ 1, byte ^ 0x80, 0xff - byte] {
+        let (mut whole, mut punctured) = dealt_trees(&sid, 0, delta);
+        let msg = cheating_extend(&mut whole, &sid, &bind, n, guess);
+        as_expected &= punctured.extend_check(&sid, &bind, delta, n, &msg).is_some() == (guess == byte);
+    }
+    check("aesop COT: inconsistent bits pass only with a right guess at a byte of delta", as_expected);
+}
+
+/// Shares of random bits from a trusted dealer, instead of COTs.
+fn dealt_shares(parties: &[Party; 2], n: usize) -> [Vec<Share>; 2] {
+    let mut out = [Vec::with_capacity(n), Vec::with_capacity(n)];
+    for _ in 0..n {
+        let r: [u8; 33] = rng::bytes();
+        let bits = [r[32] & 1, r[32] >> 1 & 1];
+        let keys = [u128::from_le_bytes(r[..16].try_into().unwrap()), u128::from_le_bytes(r[16..32].try_into().unwrap())];
+        for p in 0..2 {
+            // `keys[p]` is party p's key for the other's bit.
+            let tag = keys[1 - p] ^ parties[1 - p].delta & cot::mask(bits[p] as u128);
+            out[p].push(Share { bit: bits[p], tag, key: keys[p] });
+        }
+    }
+    out
+}
+
+fn parties() -> [Party; 2] {
+    let sid = core::array::from_fn(|_| u64::from_le_bytes(rng::bytes()));
+    let d = |low: u128| u128::from_le_bytes(rng::bytes()) & !3 | low;
+    [Party { index: 0, delta: d(2), sid }, Party { index: 1, delta: d(1), sid }]
+}
+
+/// The shared bit, if both tags are right.
+fn reveal(parties: &[Party; 2], a: &Share, b: &Share) -> Option<u8> {
+    let good = a.tag == b.key ^ parties[1].delta & cot::mask(a.bit as u128)
+        && b.tag == a.key ^ parties[0].delta & cot::mask(b.bit as u128);
+    if good { Some(a.bit ^ b.bit) } else { None }
+}
+
+/// What a cheating party changes in the preprocessing.
+#[derive(Clone, Copy, PartialEq)]
+enum PrepFault {
+    None,
+    /// The server's row for triple `k`, by adding `e`.
+    Row(usize, u64),
+    /// The server's bit for the product of triple `k`.
+    ProductBit(usize),
+    /// The server's opened bit `i`.
+    Opened(usize),
+}
+
+/// Why the preprocessing stopped, or its results.
+enum PrepEnd {
+    Products,
+    Opening,
+    Done([Material; 2]),
+}
+
+fn run_prep(parties: &[Party; 2], shares: &[Vec<Share>; 2], fault: PrepFault) -> PrepEnd {
+    let mut p = [Prep::new(PAPER, parties[0], &shares[0]), Prep::new(PAPER, parties[1], &shares[1])];
+    let mut rows = [p[0].rows(), p[1].rows()];
+    if let PrepFault::Row(k, e) = fault {
+        for i in 0..42 {
+            rows[0][(42 * k + i) / 8] ^= ((e >> i & 1) as u8) << ((42 * k + i) % 8);
+        }
+    }
+    let mut bits = [p[0].product_bits(&rows[1]), p[1].product_bits(&rows[0])];
+    if let PrepFault::ProductBit(k) = fault {
+        bits[0][k / 8] ^= 1 << (k % 8);
+    }
+    if p[0].products(&bits[0], &bits[1]) != p[1].products(&bits[1], &bits[0]) {
+        return PrepEnd::Products;
+    }
+    let coin = rng::bytes();
+    let [a, b] = p;
+    let b = [a.bucket(&coin), b.bucket(&coin)];
+    let mut opened = [b[0].open(), b[1].open()];
+    if let PrepFault::Opened(i) = fault {
+        opened[0].bits[i / 8] ^= 1 << (i % 8);
+    }
+    let [s, c] = b;
+    match (s.finish(&opened[1]), c.finish(&opened[0])) {
+        (Some(s), Some(c)) => PrepEnd::Done([s, c]),
+        _ => PrepEnd::Opening,
+    }
+}
+
+fn preprocessing(check: &mut dyn FnMut(&str, bool)) {
+    let parties = parties();
+    let shares = dealt_shares(&parties, PAPER.shares());
+    let mut good = false;
+    if let PrepEnd::Done([s, c]) = run_prep(&parties, &shares, PrepFault::None) {
+        good = true;
+        let mut ones = 0;
+        for j in 0..ANDS {
+            let v = |a: &[Share], b: &[Share]| reveal(&parties, &a[j], &b[j]);
+            let (l, r, p) = (v(&s.left, &c.left), v(&s.right, &c.right), v(&s.product, &c.product));
+            good &= l.is_some() && r.is_some() && p == Some(l.unwrap_or(0) & r.unwrap_or(0));
+            ones += p.unwrap_or(0) as usize;
+        }
+        // A quarter of the products are 1.
+        good &= ones > 900 && ones < 1340;
+    }
+    check("aesop preprocessing: authenticated products of all gates", good);
+
+    // Fig. 2: adding `e` to a row changes the client's value by `x_1 e`, where
+    // x_1 is the client's share of the left input. The parties disagree if and
+    // only if that share is 1, so the server guesses one bit and is caught with
+    // probability 1/2. The bit is a fresh random mask.
+    let mut as_expected = true;
+    let mut caught = 0;
+    let first_x = PAPER.inputs() + ANDS;
+    for i in 0..12 {
+        let k = 1493 * i;
+        let end = run_prep(&parties, &shares, PrepFault::Row(k, 1 << (1 + i)));
+        let stopped = match end {
+            PrepEnd::Products => true,
+            _ => false,
+        };
+        as_expected &= stopped == (shares[1][first_x + k].bit == 1);
+        caught += stopped as u32;
+    }
+    check("aesop leaky AND: a wrong row is one guess at a left input", as_expected && caught > 0 && caught < 12);
+
+    let mut caught = 0;
+    for k in [0, 5000, 17919] {
+        if let PrepEnd::Products = run_prep(&parties, &shares, PrepFault::ProductBit(k)) {
+            caught += 1;
+        }
+    }
+    check("aesop leaky AND: a wrong product bit is always caught", caught == 3);
+    let mut caught = 0;
+    for i in [0, 10079, 10080, 14559] {
+        if let PrepEnd::Opening = run_prep(&parties, &shares, PrepFault::Opened(i)) {
+            caught += 1;
+        }
+    }
+    check("aesop buckets: a wrong opened bit is always caught", caught == 4);
+}
+
+/// Finished preprocessing from a trusted dealer.
+fn dealt_material(parties: &[Party; 2]) -> [Material; 2] {
+    let shares = dealt_shares(parties, PAPER.inputs() + ANDS);
+    let mut m = [0, 1].map(|p| {
+        let (inputs, gate) = shares[p].split_at(PAPER.inputs());
+        prep::wire_masks(PAPER, parties[p], inputs.to_vec(), gate.to_vec())
+    });
+    let fresh = dealt_shares(parties, ANDS);
+    for j in 0..ANDS {
+        let product = (m[0].left[j].bit ^ m[1].left[j].bit) & (m[0].right[j].bit ^ m[1].right[j].bit);
+        let flip = product ^ fresh[0][j].bit ^ fresh[1][j].bit;
+        for p in 0..2 {
+            let share = parties[p].add_public(&fresh[p][j], flip);
+            m[p].product.push(share);
+        }
+    }
+    m
+}
+
+/// What a malicious server does to the garbled circuit.
+#[derive(Clone, Copy)]
+enum GarbleFault {
+    None,
+    /// Adds a value to row 0 or 1 of a gate.
+    Row(usize, usize, u128),
+    /// Flips the bit that shows a gate's masked output.
+    Select(usize),
+    /// Garbles with one wrong share of a mask or product.
+    Mask(usize),
+    Product(usize),
+    /// Sends the label for the other masked value of a client's input wire.
+    Label(usize),
+}
+
+/// Runs the garbling on dealt preprocessing. Returns the output if the client
+/// accepts, and the masked inputs of all gates.
+fn run_garbled(k: &[u8], x: &[u8], fault: GarbleFault) -> (Option<Vec<u8>>, Vec<[u8; 3]>) {
+    let parties = parties();
+    let [mut s, c] = dealt_material(&parties);
+    let delta = parties[0].delta;
+    let mut wires = circuit::key_schedule(&mut Plain(0), Cipher::Aes128, &to_bits(k));
+    wires.extend(to_bits(x));
+    let values: Vec<u8> = (0..PAPER.inputs()).map(|w| wires[w] ^ s.inputs[w].bit ^ c.inputs[w].bit).collect();
+    let zeros: Vec<u128> = (0..PAPER.inputs()).map(|_| u128::from_le_bytes(rng::bytes())).collect();
+    let mut labels: Vec<u128> = zeros.iter().zip(&values).map(|(l, v)| l ^ delta & cot::mask(*v as u128)).collect();
+    match fault {
+        GarbleFault::Mask(i) => s.left[prep::slot(i)].bit ^= 1,
+        GarbleFault::Product(i) => s.product[prep::slot(i)].bit ^= 1,
+        GarbleFault::Label(i) => labels[KEY_WIRES + i] ^= delta,
+        _ => {}
+    }
+    let mut tables = garble::garble(&s, &zeros);
+    match fault {
+        GarbleFault::Row(i, row, e) => tables.rows[i][row] ^= e,
+        GarbleFault::Select(i) => tables.select[i] ^= 1,
+        GarbleFault::Mask(i) => s.left[prep::slot(i)].bit ^= 1,
+        GarbleFault::Product(i) => s.product[prep::slot(i)].bit ^= 1,
+        _ => {}
+    }
+    let trace = garble::evaluate(&c, &tables, &labels, &values);
+    let claimed: Vec<u8> = trace.gates.iter().map(|g| g[2]).collect();
+    let chi = u128::from_le_bytes(rng::bytes());
+    let server = garble::check_sum(&s, &garble::replay(Cipher::Aes128, &values, &claimed), chi);
+    let client = garble::check_sum(&c, &trace, chi);
+    let out: Vec<u8> = (0..128).map(|i| trace.outputs[i] ^ s.outputs[i].bit ^ c.outputs[i].bit).collect();
+    (if server == client { Some(from_bits(&out)) } else { None }, trace.gates)
+}
+
+/// The attack of `attacks::predicate_garbling`: the server garbles a circuit that
+/// is wrong for some inputs only, and sees whether the client accepts.
+fn malicious_garbler(check: &mut dyn FnMut(&str, bool)) {
+    let k: [u8; 16] = rng::bytes();
+    let x: [u8; 16] = rng::bytes();
+    let expect = aes_plain(Cipher::Aes128, &k, &x);
+    check("aesop garbling: honest run", run_garbled(&k, &x, GarbleFault::None).0 == Some(expect.clone()));
+
+    // Whatever the server does, the client never accepts a wrong output. It
+    // accepts only if the masked values did not touch the change.
+    let junk = u128::from_le_bytes(rng::bytes());
+    let mut never_wrong = true;
+    let mut as_expected = true;
+    for i in [0, 27, 2000, 4479] {
+        for (row, e) in [(0, 2), (1, 2), (0, junk), (1, junk)] {
+            let (out, gates) = run_garbled(&k, &x, GarbleFault::Row(i, row, e));
+            never_wrong &= out.is_none() || out.as_ref() == Some(&expect);
+            // `junk` may leave bit 1 alone at a gate of the last round, and then
+            // only a label that is never used again is wrong.
+            if e == 2 || i < 4320 && (junk >> 1 & 1) == 1 {
+                as_expected &= out.is_none() == (gates[i][row] == 1);
+            }
+        }
+        // Garbling with a wrong mask of the left input changes row 1.
+        let (out, gates) = run_garbled(&k, &x, GarbleFault::Mask(i));
+        as_expected &= out.is_none() == (gates[i][1] == 1);
+        as_expected &= run_garbled(&k, &x, GarbleFault::Select(i)).0.is_none();
+        as_expected &= run_garbled(&k, &x, GarbleFault::Product(i)).0.is_none();
+    }
+    for i in [0, 77, 127] {
+        as_expected &= run_garbled(&k, &x, GarbleFault::Label(i)).0.is_none();
+    }
+    check("aesop garbling: no tampered circuit gives a wrong output", never_wrong);
+    check("aesop garbling: a changed row is seen if and only if its masked input is 1", as_expected);
+
+    // The server aims at the first gate of the S-box on one input byte. In
+    // Yao's protocol the client would accept for one of these two inputs and
+    // refuse the other. Here the masked bit is uniform for both, so the client
+    // stops with probability 1/2 for each. For 64 runs, a count outside 9..=55
+    // has a chance below 2^-30.
+    let mut counts = [0u32; 2];
+    for (c, byte) in [0x00u8, 0xff].into_iter().enumerate() {
+        for _ in 0..64 {
+            counts[c] += run_garbled(&k, &[byte; 16], GarbleFault::Row(0, 0, 2)).0.is_none() as u32;
+        }
+    }
+    check(
+        "aesop garbling: predicate garbling aborts with probability 1/2 for any input",
+        counts.iter().all(|c| *c > 8 && *c < 56),
+    );
+}
+
+fn proofs(check: &mut dyn FnMut(&str, bool)) {
+    let delta = u128::from_le_bytes(rng::bytes()) | 1;
+    let n = 128 + Cipher::Aes128.schedule_ands() + zk::MASK_COTS;
+    let bits: Vec<u8> = (0..n).map(|_| rng::bytes::<1>()[0] & 1).collect();
+    let tags: Vec<u128> = (0..n).map(|_| u128::from_le_bytes(rng::bytes())).collect();
+    let keys: Vec<u128> = bits.iter().zip(&tags).map(|(b, t)| t ^ delta & cot::mask(*b as u128)).collect();
+    let chi = u128::from_le_bytes(rng::bytes());
+    let k: [u8; 16] = rng::bytes();
+    // `wrong` is a gate whose output the prover lies about.
+    let run = |wrong: Option<usize>, change: u128| {
+        let mut p = zk::Prover::new(&bits, &tags);
+        let inputs: Vec<zk::Value> = to_bits(&k).iter().map(|b| p.commit(*b)).collect();
+        let out = circuit::key_schedule(&mut p, Cipher::Aes128, &inputs);
+        if let Some(i) = wrong {
+            p.corrections[128 + i] ^= 1;
+        }
+        let corrections = p.corrections.clone();
+        let mut proof = p.finish(chi);
+        proof[1] ^= change;
+        let mut v = zk::Verifier::new(&keys, &corrections, delta, chi);
+        let inputs: Vec<u128> = (0..128).map(|_| v.commit()).collect();
+        let seen = circuit::key_schedule(&mut v, Cipher::Aes128, &inputs);
+        let tied = out.iter().zip(&seen).all(|(o, s)| o.tag == s ^ delta & cot::mask(o.bit as u128));
+        v.finish(&proof) && tied
+    };
+    check("aesop proof: honest key schedule", run(None, 0));
+    check("aesop proof: a false AND gate is refused", !run(Some(0), 0) && !run(Some(1119), 0));
+    check("aesop proof: a changed proof is refused", !run(None, 1));
+}
+
+/// A party that sends something else than it should in message `n`, but whose
+/// transcript agrees with what it sent. So only the check that is meant for the
+/// changed part can stop the other party. Returns whether the client got
+/// an output.
+fn deviate(k: &aesop::Key, verifiable: bool, n: usize, change: &dyn Fn(&mut Vec<u8>)) -> bool {
+    fn step<T>(n: usize, at: usize, before: aesop::Transcript, sender: Option<&mut aesop::Transcript>, bytes: Vec<u8>, change: &dyn Fn(&mut Vec<u8>), read: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+        let mut bytes = bytes;
+        if n == at {
+            change(&mut bytes);
+            if let Some(t) = sender {
+                *t = before;
+                t.add(&bytes);
+            }
+        }
+        read(&bytes)
+    }
+    let run = || -> Option<[u8; 64]> {
+        let commitment = if verifiable { Some(k.commitment()) } else { None };
+        let (client, m1) = aesop::client_start(commitment);
+        let (mut server, m) = aesop::server_start(k, &m1);
+        let m = step(n, 2, client.transcript, Some(&mut server.transcript), m.to_bytes(), change, aesop::Msg2::from_bytes)?;
+        let (mut client, m) = aesop::client_trees(client, &m)?;
+        let m = step(n, 3, server.transcript, Some(&mut client.transcript), m.to_bytes(), change, aesop::Msg3::from_bytes)?;
+        let (mut server, m) = aesop::server_trees(server, &m)?;
+        let m = step(n, 4, client.transcript, Some(&mut server.transcript), m.to_bytes(), change, |b| aesop::Msg4::from_bytes(b, verifiable))?;
+        let (mut client, m) = aesop::client_rows(client, &m)?;
+        let m = step(n, 5, server.transcript, Some(&mut client.transcript), m.to_bytes(), change, aesop::Msg5::from_bytes)?;
+        let (mut server, m) = aesop::server_products(server, &m)?;
+        let m = step(n, 6, client.transcript, Some(&mut server.transcript), m.to_bytes(), change, aesop::Msg6::from_bytes)?;
+        let (mut client, m) = aesop::client_open(client, &m)?;
+        let m = step(n, 7, server.transcript, Some(&mut client.transcript), m.to_bytes(), change, aesop::Msg7::from_bytes)?;
+        let (mut server, m) = aesop::server_garble(server, &m)?;
+        let m = step(n, 8, client.transcript, Some(&mut server.transcript), m.to_bytes(), change, |b| aesop::Msg8::from_bytes(b, verifiable))?;
+        let client = aesop::client_check(client, m)?;
+        let (client, m) = aesop::client_input(client, b"x");
+        let (server, m) = aesop::server_labels(server, &m);
+        let (client, m) = aesop::client_evaluate(client, &m);
+        let m = step(n, 11, server.transcript, None, m.to_bytes(), change, aesop::Msg11::from_bytes)?;
+        let m = aesop::server_finish(server, &m)?;
+        let m = step(n, 12, aesop::Transcript::default(), None, m.to_bytes(), change, aesop::Msg12::from_bytes)?;
+        aesop::client_finish(client, &m)
+    };
+    run().is_some()
+}
+
+fn cheating_parties(check: &mut dyn FnMut(&str, bool)) {
+    let k = key();
+    let flip = |from_end: bool, at: usize| {
+        move |b: &mut Vec<u8>| {
+            let i = if from_end { b.len() - at } else { at };
+            b[i] ^= 1;
+        }
+    };
+    let mut stopped = [false; 2];
+    for low in 0..2u128 {
+        let (client, m1) = aesop::client_start(None);
+        let delta = u128::from_le_bytes(rng::bytes()) & !3 | 2 | low;
+        let (server, m2) = aesop::server_start_with(&k, &m1, delta);
+        let (client, m3) = aesop::client_trees(client, &m2).unwrap();
+        let (_, m4) = aesop::server_trees(server, &m3).unwrap();
+        stopped[low as usize] = aesop::client_rows(client, &m4).is_none();
+    }
+    check("aesop: a server with an odd delta is caught", stopped == [false, true]);
+
+    // The server wants another coin once it has seen the client's.
+    let (client, m2, server) = {
+        let (client, m1) = aesop::client_start(None);
+        let (server, m2) = aesop::server_start(&k, &m1);
+        (client, m2, server)
+    };
+    let (client, m3) = aesop::client_trees(client, &m2).unwrap();
+    let (mut server, m4) = aesop::server_trees(server, &m3).unwrap();
+    let (client, m5) = aesop::client_rows(client, &m4).unwrap();
+    server.coin = rng::bytes();
+    let (_, m6) = aesop::server_products(server, &m5).unwrap();
+    check("aesop: a server that changes its coin is caught", aesop::client_open(client, &m6).is_none());
+
+    check("aesop: the changed runs work without a change", deviate(&k, true, 0, &|_| {}));
+    // Offsets from the front count the tag byte.
+    let server = [
+        ("a level sum of a tree", 4, false, 17 + 16),
+        ("a sum of leaf checks", 4, false, 17 + 4096),
+        ("the digest of leaf checks", 4, false, 17 + 4096 + 512),
+        ("a correction bit of a COT", 4, false, 17 + 4096 + 544),
+        ("the nonce of the equality check", 8, false, 1),
+        ("a bucket opening", 8, false, 33),
+        ("a mask of the client's input", 8, false, 33 + 1820 + 32),
+        ("a masked key bit", 8, true, 16 * 448 + 32 + 56),
+        ("the digest of the key's hash", 8, true, 16 * 448 + 32 + 56 + 32),
+        ("the proof", 8, true, 16 * 448 + 32 + 56 + 32 + 32),
+        ("the answer to the gate check", 12, false, 1),
+        ("a mask of the output", 12, false, 33),
+    ];
+    for (what, n, from_end, at) in server {
+        check(&format!("aesop: a server that changes {what} is caught"), !deviate(&k, true, n, &flip(from_end, at)));
+    }
+    let client = [
+        ("a sum of leaf checks", 3, false, 1 + 172032),
+        ("the digest of leaf checks", 3, false, 1 + 172032 + 512),
+        ("a correction bit of a COT", 3, false, 1 + 172032 + 544),
+        ("the proof that its delta is odd", 5, false, 1),
+        ("the equality check", 7, false, 1),
+        ("a bucket opening", 7, false, 33),
+        ("a mask of a key wire", 7, false, 33 + 1820 + 32),
+        ("a masked gate value", 11, false, 1),
+        ("the gate check", 11, false, 561),
+    ];
+    for (what, n, from_end, at) in client {
+        check(&format!("aesop: a client that changes {what} is caught"), !deviate(&k, true, n, &flip(from_end, at)));
+    }
+}
+
+/// Any change on the wire, and any message of another kind or length.
+fn wire(check: &mut dyn FnMut(&str, bool)) {
+    let k = key();
+    let mut messages: Vec<Vec<u8>> = Vec::new();
+    aesop::exchange(PAPER, &k, &[b"x"], Some(k.commitment()), &mut |_, b| messages.push(b.clone()));
+    let again = |n: usize, b: &[u8]| -> Option<Vec<u8>> {
+        Some(match n {
+            1 => aesop::Msg1::from_bytes(b)?.to_bytes(),
+            2 => aesop::Msg2::from_bytes(b)?.to_bytes(),
+            3 => aesop::Msg3::from_bytes(b)?.to_bytes(),
+            4 => aesop::Msg4::from_bytes(b, true)?.to_bytes(),
+            5 => aesop::Msg5::from_bytes(b)?.to_bytes(),
+            6 => aesop::Msg6::from_bytes(b)?.to_bytes(),
+            7 => aesop::Msg7::from_bytes(b)?.to_bytes(),
+            8 => aesop::Msg8::from_bytes(b, true)?.to_bytes(),
+            9 => aesop::Msg9::from_bytes(b)?.to_bytes(),
+            10 => aesop::Msg10::from_bytes(b)?.to_bytes(),
+            11 => aesop::Msg11::from_bytes(b)?.to_bytes(),
+            _ => aesop::Msg12::from_bytes(b)?.to_bytes(),
+        })
+    };
+    let mut good = messages.len() == aesop::MESSAGES;
+    for (i, m) in messages.iter().enumerate() {
+        good &= again(i + 1, m).as_ref() == Some(m);
+        good &= again(i + 1, &m[..m.len() - 1]).is_none();
+        let mut longer = m.clone();
+        longer.push(0);
+        good &= again(i + 1, &longer).is_none();
+        good &= again((i + 1) % 12 + 1, m).is_none();
+    }
+    check("aesop messages: roundtrip, and strict lengths and tags", good);
+
+    let mut caught = true;
+    for n in 1..aesop::MESSAGES + 1 {
+        let out = aesop::exchange(PAPER, &k, &[b"x"], None, &mut |i, b| {
+            if i == n {
+                let at = 1 + rng::below(b.len() as u64 - 1) as usize;
+                b[at] ^= 1 << rng::below(8);
+            }
+        });
+        caught &= out.is_none();
+    }
+    check("aesop: a flipped bit in any message gives no output", caught);
+}
+
+fn key() -> aesop::Key {
+    aesop::derive_key(&rng::bytes(), b"alice@example.org")
+}
+
+fn whole_protocol(check: &mut dyn FnMut(&str, bool)) {
+    let k = key();
+    let x = b"correct horse battery staple";
+    let start = std::time::Instant::now();
+    let (out, sizes) = aesop::run_local(&k, x, None);
+    println!("     AESOP: {} bytes in {} messages {:?}, {} ms for both parties", sizes.iter().sum::<usize>(), sizes.len(), sizes, start.elapsed().as_millis());
+    check("aesop OPRF: output is the PRF", out == Some(aesop::eval(&k, x)));
+    let start = std::time::Instant::now();
+    let (out, sizes) = aesop::run_local(&k, x, Some(k.commitment()));
+    println!("     AESOP, verifiable: {} bytes, {} ms for both parties", sizes.iter().sum::<usize>(), start.elapsed().as_millis());
+    check("aesop VOPRF: output is the PRF", out == Some(aesop::eval(&k, x)));
+    let k256 = aesop::derive_key_for(Cipher::Aes256, &rng::bytes(), b"");
+    let batch: [&[u8]; 3] = [b"", b"one", b"two"];
+    for (params, key, verifiable) in [
+        (Params { count: 3, ..PAPER }, &k, false),
+        (Params { cipher: Cipher::Aes256, ..PAPER }, &k256, true),
+        (Params { cipher: Cipher::Aes256, statistical: 64, count: 1 }, &k256, false),
+    ] {
+        let xs = &batch[..params.count];
+        let commitment = if verifiable { Some(key.commitment()) } else { None };
+        let start = std::time::Instant::now();
+        let (out, sizes) = aesop::run_batch(params, key, xs, commitment);
+        println!("     AESOP, {:?}, verifiable {}: {} bytes, {} ms for both parties", params, verifiable, sizes.iter().sum::<usize>(), start.elapsed().as_millis());
+        check("aesop OPRF with other parameters: outputs are the PRF", out == Some(xs.iter().map(|x| aesop::eval(key, x)).collect()));
+    }
+    let other = aesop::client_start_for(Params { count: 1 << 20, ..PAPER }, None).1.to_bytes();
+    check("aesop: a server refuses parameters that are not its own", aesop::Msg1::from_bytes(&other).is_none());
+    check("aesop VOPRF: another key is refused", aesop::run_local(&key(), x, Some(k.commitment())).0.is_none());
+}
+
+pub fn run(check: &mut dyn FnMut(&str, bool)) {
+    primitives(check);
+    base_ot(check);
+    correlated_ot(check);
+    circuits(check);
+    preprocessing(check);
+    proofs(check);
+    malicious_garbler(check);
+    whole_protocol(check);
+    cheating_parties(check);
+    wire(check);
+}

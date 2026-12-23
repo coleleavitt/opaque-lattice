@@ -1,0 +1,66 @@
+//! GF(2^128) with the polynomial x^128 + x^7 + x^2 + x + 1. Bit `i` of a `u128`
+//! is the coefficient of `x^i`. No branch or index depends on a value.
+
+/// The product of two binary polynomials. Integer multiplication gives it if
+/// each factor only has every fourth bit set: the sums of up to 15 ones then
+/// stay inside their four bits.
+fn clmul64(a: u64, b: u64) -> u128 {
+    const M: u64 = 0x1111_1111_1111_1111;
+    const W: u128 = 0x1111_1111_1111_1111_1111_1111_1111_1111;
+    let low = a & (u64::MAX >> 4);
+    let x = [(low & M) as u128, (low & (M << 1)) as u128, (low & (M << 2)) as u128, (low & (M << 3)) as u128];
+    let y = [(b & M) as u128, (b & (M << 1)) as u128, (b & (M << 2)) as u128, (b & (M << 3)) as u128];
+    let z0 = (x[0] * y[0]) ^ (x[1] * y[3]) ^ (x[2] * y[2]) ^ (x[3] * y[1]);
+    let z1 = (x[0] * y[1]) ^ (x[1] * y[0]) ^ (x[2] * y[3]) ^ (x[3] * y[2]);
+    let z2 = (x[0] * y[2]) ^ (x[1] * y[1]) ^ (x[2] * y[0]) ^ (x[3] * y[3]);
+    let z3 = (x[0] * y[3]) ^ (x[1] * y[2]) ^ (x[2] * y[1]) ^ (x[3] * y[0]);
+    let mut r = (z0 & W) | (z1 & (W << 1)) | (z2 & (W << 2)) | (z3 & (W << 3));
+    for i in 60..64 {
+        r ^= ((b as u128) << i) & 0u128.wrapping_sub((a >> i & 1) as u128);
+    }
+    r
+}
+
+/// The product before reduction, as low and high halves.
+fn wide(a: u128, b: u128) -> (u128, u128) {
+    let (a0, a1) = (a as u64, (a >> 64) as u64);
+    let (b0, b1) = (b as u64, (b >> 64) as u64);
+    let low = clmul64(a0, b0);
+    let high = clmul64(a1, b1);
+    let mid = clmul64(a0 ^ a1, b0 ^ b1) ^ low ^ high;
+    (low ^ (mid << 64), high ^ (mid >> 64))
+}
+
+fn reduce(low: u128, high: u128) -> u128 {
+    // The bits that x^7, x^2 and x push past x^127.
+    let over = (high >> 121) ^ (high >> 126) ^ (high >> 127);
+    let h = high ^ over;
+    low ^ h ^ (h << 1) ^ (h << 2) ^ (h << 7)
+}
+
+pub fn mul(a: u128, b: u128) -> u128 {
+    let (low, high) = wide(a, b);
+    reduce(low, high)
+}
+
+/// The sum of `a[i] * b[i]`.
+pub fn dot(a: &[u128], b: &[u128]) -> u128 {
+    let (mut low, mut high) = (0u128, 0u128);
+    for i in 0..a.len() {
+        let (l, h) = wide(a[i], b[i]);
+        low ^= l;
+        high ^= h;
+    }
+    reduce(low, high)
+}
+
+/// The sum of `bits[i] * x^i` for 128 elements, for packing 128 correlations
+/// over bits into one over the field.
+pub fn pack(rows: &[u128]) -> u128 {
+    let mut r = 0u128;
+    for i in (0..128).rev() {
+        let carry = 0u128.wrapping_sub(r >> 127);
+        r = (r << 1) ^ (carry & 0x87) ^ rows[i];
+    }
+    r
+}

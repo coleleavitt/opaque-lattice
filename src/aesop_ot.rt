@@ -1,0 +1,362 @@
+//! AESOP's base OT: the two-message 1-out-of-4 OT of Fig. 6 (Cui et al., eprint
+//! 2026/3223), secure against malicious parties in the ideal-cipher and random
+//! oracle models under Module-LWE.
+//!
+//! For instance `i` with choice `b` the receiver draws a 32-byte anchor `c`,
+//! hashes it to `(rho, h) = Hhat_b(i, c)`, makes a K-PKE key `(rho, t)`, and
+//! sends `r = t - h` and `z = E_K(c)` for `K = J_b(i, r)`. The sender decrypts
+//! `z` under the keys of all four branches. That gives four public keys
+//! `(rho_a, r + h_a)`, of which the receiver knows the secret key of one.
+//!
+//! The ideal cipher is Rijndael with 256-bit blocks and keys, as in section 7.1.
+//! `J` is SHA3-256 and `Hhat` is SHAKE256. All encodings are those of the
+//! authors' implementation (`emp-ot`, `aesop_ot4.h`, profile below), so its test
+//! vectors apply.
+
+use crate::keccak::Sponge;
+use crate::kpke::{self, CT_LEN, VEC_LEN, Vector};
+use crate::mlkem::{self, ZERO};
+use crate::wire::{Reader, Writer};
+use crate::zeroize::wipe;
+use crate::rng;
+
+const PROFILE: &[u8] = b"aesop:ot4:two-message:byteencode12-offset:kpke-du9-dv3:sha3-256:shake256:rijndael256";
+
+/// What the sender offers in one instance.
+pub type Table = [[u8; 32]; 4];
+
+pub struct Request {
+    /// For each instance the encoded offset `r` and the encrypted anchor `z`.
+    pub entries: Vec<([u8; VEC_LEN], [u8; 32])>,
+}
+
+pub struct Reply {
+    pub cts: Vec<[[u8; CT_LEN]; 4]>,
+}
+
+pub struct ReceiverState {
+    choices: Vec<u8>,
+    secrets: Vec<Vector>,
+}
+
+impl Drop for ReceiverState {
+    fn drop(&mut self) {
+        wipe(&mut self.choices);
+        for s in self.secrets.iter_mut() {
+            wipe(&mut s[0]);
+            wipe(&mut s[1]);
+        }
+    }
+}
+
+impl Request {
+    pub fn write(&self, w: &mut Writer) {
+        for (r, z) in &self.entries {
+            w.bytes(r).bytes(z);
+        }
+    }
+
+    pub fn read(r: &mut Reader, m: usize) -> Option<Request> {
+        let mut entries = Vec::with_capacity(m);
+        for _ in 0..m {
+            entries.push((r.array()?, r.array()?));
+        }
+        Some(Request { entries })
+    }
+}
+
+impl Reply {
+    pub fn write(&self, w: &mut Writer) {
+        for c in &self.cts {
+            for a in 0..4 {
+                w.bytes(&c[a]);
+            }
+        }
+    }
+
+    pub fn read(r: &mut Reader, m: usize) -> Option<Reply> {
+        let mut cts = Vec::with_capacity(m);
+        for _ in 0..m {
+            cts.push([r.array()?, r.array()?, r.array()?, r.array()?]);
+        }
+        Some(Reply { cts })
+    }
+}
+
+/// Rijndael with `Nb = Nk = 8`, which is not AES-256: the block has 32 bytes.
+pub mod rijndael256 {
+    use crate::aes;
+    use crate::zeroize::wipe;
+
+    type Keys = [[u8; 32]; 15];
+
+    /// The distances of ShiftRows for a state of eight columns.
+    const SHIFTS: [usize; 4] = [0, 1, 3, 4];
+
+    fn sub_bytes(s: &mut [u8; 32]) {
+        for half in 0..2 {
+            let mut t: [u8; 16] = s[16 * half..16 * half + 16].try_into().unwrap();
+            aes::sub_bytes(&mut t);
+            s[16 * half..16 * half + 16].copy_from_slice(&t);
+        }
+    }
+
+    fn xtime(v: u8) -> u8 {
+        v << 1 ^ (v >> 7) * 0x1b
+    }
+
+    fn sub_word(t: [u8; 4]) -> [u8; 4] {
+        let mut s = [0u8; 16];
+        s[..4].copy_from_slice(&t);
+        aes::sub_bytes(&mut s);
+        [s[0], s[1], s[2], s[3]]
+    }
+
+    fn expand(key: &[u8; 32]) -> Keys {
+        let mut w = [[0u8; 4]; 120];
+        for i in 0..32 {
+            w[i / 4][i % 4] = key[i];
+        }
+        let mut rcon = 1u8;
+        for i in 8..120 {
+            let mut t = w[i - 1];
+            if i % 8 == 0 {
+                t = sub_word([t[1], t[2], t[3], t[0]]);
+                t[0] ^= rcon;
+                rcon = xtime(rcon);
+            } else if i % 8 == 4 {
+                t = sub_word(t);
+            }
+            for b in 0..4 {
+                w[i][b] = w[i - 8][b] ^ t[b];
+            }
+        }
+        let mut keys = [[0u8; 32]; 15];
+        for i in 0..480 {
+            keys[i / 32][i % 32] = w[i / 4][i % 4];
+        }
+        keys
+    }
+
+    fn add_key(s: &mut [u8; 32], k: &[u8; 32]) {
+        for i in 0..32 {
+            s[i] ^= k[i];
+        }
+    }
+
+    fn mix_columns(s: &mut [u8; 32]) {
+        for c in 0..8 {
+            let a = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]];
+            let all = a[0] ^ a[1] ^ a[2] ^ a[3];
+            for r in 0..4 {
+                s[4 * c + r] = a[r] ^ all ^ xtime(a[r] ^ a[(r + 1) % 4]);
+            }
+        }
+    }
+
+    /// No branch or index depends on the key or the block.
+    pub fn encrypt(key: &[u8; 32], block: &[u8; 32]) -> [u8; 32] {
+        let mut keys = expand(key);
+        let mut s = *block;
+        add_key(&mut s, &keys[0]);
+        for round in 1..15 {
+            sub_bytes(&mut s);
+            let t = s;
+            for c in 0..8 {
+                for r in 0..4 {
+                    s[4 * c + r] = t[4 * ((c + SHIFTS[r]) % 8) + r];
+                }
+            }
+            if round < 14 {
+                mix_columns(&mut s);
+            }
+            add_key(&mut s, &keys[round]);
+        }
+        for k in keys.iter_mut() {
+            wipe(k);
+        }
+        s
+    }
+
+    /// The inverse S-box as a table, from the circuit for the S-box.
+    pub fn inverse_sbox() -> [u8; 256] {
+        let mut table = [0u8; 256];
+        for i in 0..16 {
+            let mut t = [0u8; 16];
+            for j in 0..16 {
+                t[j] = (16 * i + j) as u8;
+            }
+            aes::sub_bytes(&mut t);
+            for j in 0..16 {
+                table[t[j] as usize] = (16 * i + j) as u8;
+            }
+        }
+        table
+    }
+
+    /// Looks its state up in `inverse`, so the key and the block have to be
+    /// public. The OT only decrypts what was sent, under keys that anyone can
+    /// compute.
+    pub fn decrypt_public(inverse: &[u8; 256], key: &[u8; 32], block: &[u8; 32]) -> [u8; 32] {
+        let keys = expand(key);
+        let mut s = *block;
+        for round in (1..15).rev() {
+            add_key(&mut s, &keys[round]);
+            if round < 14 {
+                // The fourth power of MixColumns is the identity.
+                mix_columns(&mut s);
+                mix_columns(&mut s);
+                mix_columns(&mut s);
+            }
+            let t = s;
+            for c in 0..8 {
+                for r in 0..4 {
+                    s[4 * ((c + SHIFTS[r]) % 8) + r] = inverse[t[4 * c + r] as usize];
+                }
+            }
+        }
+        add_key(&mut s, &keys[0]);
+        s
+    }
+}
+
+fn absorb_str(s: &mut Sponge, data: &[u8]) {
+    s.absorb(&(data.len() as u16).to_le_bytes());
+    s.absorb(data);
+}
+
+/// Absorbs what `J` and `Hhat` both start with. Instances count from 1.
+fn absorb_query(s: &mut Sponge, label: &[u8], sid: &[u8; 16], m: usize, i: usize, branch: u8) {
+    absorb_str(s, label);
+    absorb_str(s, PROFILE);
+    s.absorb(sid);
+    s.absorb(&(m as u64).to_le_bytes());
+    s.absorb(&(i as u64 + 1).to_le_bytes());
+    s.absorb(&[branch]);
+}
+
+pub fn cipher_key(sid: &[u8; 16], m: usize, i: usize, branch: u8, offset: &[u8; VEC_LEN]) -> [u8; 32] {
+    let mut s = Sponge::sha3_256();
+    absorb_query(&mut s, b"aesop:ot4:J", sid, m, i, branch);
+    s.absorb(offset);
+    let mut out = [0u8; 32];
+    s.squeeze(&mut out);
+    out
+}
+
+/// `Hhat`: the matrix seed and the shift. The time depends on how many samples
+/// are rejected, as in ML-KEM's matrix expansion; the anchor is fresh and random.
+pub fn seed_and_shift(sid: &[u8; 16], m: usize, i: usize, branch: u8, anchor: &[u8; 32]) -> ([u8; 32], Vector) {
+    let mut s = Sponge::shake256();
+    absorb_query(&mut s, b"aesop:ot4:Hhat", sid, m, i, branch);
+    s.absorb(anchor);
+    let mut rho = [0u8; 32];
+    s.squeeze(&mut rho);
+    let mut h = [ZERO; 2];
+    let mut n = 0;
+    while n < 512 {
+        let mut b = [0u8; 3];
+        s.squeeze(&mut b);
+        let b = [b[0] as u32, b[1] as u32, b[2] as u32];
+        for c in [b[0] | (b[1] & 15) << 8, b[1] >> 4 | b[2] << 4] {
+            if c < mlkem::Q && n < 512 {
+                h[n / 256][n % 256] = c;
+                n += 1;
+            }
+        }
+    }
+    (rho, h)
+}
+
+/// One instance of the receiver's message, and its secret key.
+fn request_one(sid: &[u8; 16], m: usize, i: usize, choice: u8, anchor: &[u8; 32], noise: &[u8; 32]) -> (([u8; VEC_LEN], [u8; 32]), Vector) {
+    let (rho, h) = seed_and_shift(sid, m, i, choice, anchor);
+    let (mut t, secret) = kpke::keygen(&rho, noise);
+    mlkem::sub(&mut t[0], &h[0]);
+    mlkem::sub(&mut t[1], &h[1]);
+    let offset = kpke::encode_vec(&t);
+    let z = rijndael256::encrypt(&cipher_key(sid, m, i, choice, &offset), anchor);
+    ((offset, z), secret)
+}
+
+/// The receiver's message from given randomness: an anchor and a noise seed for
+/// each instance. Choices are 0 to 3.
+pub fn receiver_request_from(sid: &[u8; 16], choices: &[u8], randomness: &[[[u8; 32]; 2]]) -> (ReceiverState, Request) {
+    let m = choices.len();
+    let mut entries = Vec::with_capacity(m);
+    let mut secrets = Vec::with_capacity(m);
+    for i in 0..m {
+        let (entry, secret) = request_one(sid, m, i, choices[i], &randomness[i][0], &randomness[i][1]);
+        entries.push(entry);
+        secrets.push(secret);
+    }
+    (ReceiverState { choices: choices.to_vec(), secrets }, Request { entries })
+}
+
+pub fn receiver_request(sid: &[u8; 16], choices: &[u8]) -> (ReceiverState, Request) {
+    let mut randomness: Vec<[[u8; 32]; 2]> = choices.iter().map(|_| [rng::bytes(), rng::bytes()]).collect();
+    let out = receiver_request_from(sid, choices, &randomness);
+    for r in randomness.iter_mut() {
+        wipe(&mut r[0]);
+        wipe(&mut r[1]);
+    }
+    out
+}
+
+/// The sender's message with given encryption coins. `None` if an offset is not
+/// a canonical encoding or the counts differ.
+pub fn sender_reply_from(sid: &[u8; 16], req: &Request, tables: &[Table], coins: &[Table]) -> Option<Reply> {
+    let m = tables.len();
+    if req.entries.len() != m {
+        return None;
+    }
+    let inverse = rijndael256::inverse_sbox();
+    let mut cts = Vec::with_capacity(m);
+    for i in 0..m {
+        let (offset, z) = &req.entries[i];
+        let r = kpke::decode_vec(offset)?;
+        let mut out = [[0u8; CT_LEN]; 4];
+        for a in 0..4 {
+            let anchor = rijndael256::decrypt_public(&inverse, &cipher_key(sid, m, i, a as u8, offset), z);
+            let (rho, mut t) = seed_and_shift(sid, m, i, a as u8, &anchor);
+            mlkem::add(&mut t[0], &r[0]);
+            mlkem::add(&mut t[1], &r[1]);
+            out[a] = kpke::encrypt(&rho, &t, &tables[i][a], &coins[i][a]);
+        }
+        cts.push(out);
+    }
+    Some(Reply { cts })
+}
+
+pub fn sender_reply(sid: &[u8; 16], req: &Request, tables: &[Table]) -> Option<Reply> {
+    let mut coins: Vec<Table> = tables.iter().map(|_| [rng::bytes(), rng::bytes(), rng::bytes(), rng::bytes()]).collect();
+    let out = sender_reply_from(sid, req, tables, &coins);
+    for c in coins.iter_mut() {
+        for a in 0..4 {
+            wipe(&mut c[a]);
+        }
+    }
+    out
+}
+
+/// The chosen entries. Reads all four ciphertexts, so that no index depends on
+/// the choice.
+pub fn receiver_finish(state: ReceiverState, reply: &Reply) -> Option<Vec<[u8; 32]>> {
+    if reply.cts.len() != state.choices.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(reply.cts.len());
+    for i in 0..reply.cts.len() {
+        let mut ct = [0u8; CT_LEN];
+        for a in 0..4u8 {
+            let d = (a ^ state.choices[i]) as u32;
+            // Without `black_box` the compiler may branch on the mask.
+            let mask = std::hint::black_box((d.wrapping_sub(1) >> 8) as u8);
+            for k in 0..CT_LEN {
+                ct[k] |= reply.cts[i][a as usize][k] & mask;
+            }
+        }
+        out.push(kpke::decrypt(&state.secrets[i], &ct));
+    }
+    Some(out)
+}

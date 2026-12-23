@@ -1,0 +1,151 @@
+//! Integers modulo l = 2^252 + 27742317777372353535851937790883648493, the
+//! order of ristretto255 (RFC 9496 section 4.4).
+//!
+//! Four 64-bit limbs in Montgomery form, R = 2^256. Every operation runs in
+//! time independent of the values; the only branches are on the public
+//! exponent l - 2.
+
+use crate::hmac::ct_eq;
+use crate::zeroize::wipe;
+
+const L: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0x0000000000000000, 0x1000000000000000];
+/// -1/l mod 2^64.
+const L_INV: u64 = 0xd2b51da312547e1b;
+const R1: [u64; 4] = [0xd6ec31748d98951d, 0xc6ef5bf4737dcf70, 0xfffffffffffffffe, 0x0fffffffffffffff];
+const R2: [u64; 4] = [0xa40611e3449c0f01, 0xd00e1ba768859347, 0xceec73d217f5be65, 0x0399411b7c309a3d];
+const R3: [u64; 4] = [0x2a9e49687b83a2db, 0x278324e6aef7f3ec, 0x8065dc6c04ec5b65, 0x0e530b773599cec7];
+const L_MINUS_2: [u64; 4] = [0x5812631a5cf5d3eb, 0x14def9dea2f79cd6, 0x0000000000000000, 0x1000000000000000];
+
+pub const BYTES: usize = 32;
+
+#[derive(Clone, Copy, Default)]
+pub struct Scalar([u64; 4]);
+
+/// `x - l` if that is not negative, else `x`, for `x < 2 l`.
+fn reduce_once(x: [u64; 4]) -> [u64; 4] {
+    let mut d = [0u64; 4];
+    let mut borrow = 0u64;
+    for i in 0..4 {
+        let t = (x[i] as u128).wrapping_sub(L[i] as u128 + borrow as u128);
+        d[i] = t as u64;
+        borrow = (t >> 64) as u64 & 1;
+    }
+    let keep = std::hint::black_box(borrow.wrapping_neg());
+    let mut out = [0u64; 4];
+    for i in 0..4 {
+        out[i] = d[i] ^ (keep & (d[i] ^ x[i]));
+    }
+    out
+}
+
+/// `a * b / 2^256 mod l`, for any `a` and for `b < l`.
+fn montgomery(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut t = [0u64; 6];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let s = t[j] as u128 + a[i] as u128 * b[j] as u128 + carry;
+            t[j] = s as u64;
+            carry = s >> 64;
+        }
+        let s = t[4] as u128 + carry;
+        t[4] = s as u64;
+        t[5] = (s >> 64) as u64;
+
+        let m = t[0].wrapping_mul(L_INV);
+        let mut carry = (t[0] as u128 + m as u128 * L[0] as u128) >> 64;
+        for j in 1..4 {
+            let s = t[j] as u128 + m as u128 * L[j] as u128 + carry;
+            t[j - 1] = s as u64;
+            carry = s >> 64;
+        }
+        let s = t[4] as u128 + carry;
+        t[3] = s as u64;
+        t[4] = t[5] + (s >> 64) as u64;
+    }
+    // Below 2 l, which fits in four limbs.
+    reduce_once([t[0], t[1], t[2], t[3]])
+}
+
+fn load(b: &[u8]) -> [u64; 4] {
+    let mut w = [0u64; 4];
+    for i in 0..32 {
+        w[i / 8] |= (b[i] as u64) << (8 * (i % 8));
+    }
+    w
+}
+
+impl Scalar {
+    pub fn one() -> Scalar {
+        Scalar(R1)
+    }
+
+    /// 512 bits, little-endian, reduced modulo l.
+    pub fn from_wide(b: &[u8; 64]) -> Scalar {
+        let lo = Scalar(montgomery(&load(&b[..32]), &R2));
+        let hi = Scalar(montgomery(&load(&b[32..]), &R3));
+        lo.add(&hi)
+    }
+
+    /// `None` unless `b` is a little-endian value below l.
+    pub fn from_canonical_bytes(b: &[u8; 32]) -> Option<Scalar> {
+        let s = Scalar(montgomery(&load(b), &R2));
+        if ct_eq(&s.to_bytes(), b) { Some(s) } else { None }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let w = montgomery(&self.0, &[1, 0, 0, 0]);
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[8 * i..8 * i + 8].copy_from_slice(&w[i].to_le_bytes());
+        }
+        out
+    }
+
+    pub fn add(&self, b: &Scalar) -> Scalar {
+        let mut s = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let t = self.0[i] as u128 + b.0[i] as u128 + carry;
+            s[i] = t as u64;
+            carry = t >> 64;
+        }
+        Scalar(reduce_once(s))
+    }
+
+    pub fn mul(&self, b: &Scalar) -> Scalar {
+        Scalar(montgomery(&self.0, &b.0))
+    }
+
+    /// The inverse, as `self^(l-2)`; 0 for 0.
+    pub fn invert(&self) -> Scalar {
+        let mut r = Scalar::one();
+        for i in (0..253).rev() {
+            r = r.mul(&r);
+            if (L_MINUS_2[i / 64] >> (i % 64)) & 1 == 1 {
+                r = r.mul(self);
+            }
+        }
+        r
+    }
+
+    pub fn is_zero(&self) -> bool {
+        ct_eq(&self.to_bytes(), &[0u8; 32])
+    }
+
+    /// Uniform in 1..l, up to a bias of about 2^-259.
+    pub fn random_nonzero() -> Scalar {
+        loop {
+            let mut b: [u8; 64] = crate::rng::bytes();
+            let s = Scalar::from_wide(&b);
+            wipe(&mut b);
+            if !s.is_zero() {
+                return s;
+            }
+        }
+    }
+
+    pub fn wipe(&mut self) {
+        wipe(&mut self.0);
+    }
+}

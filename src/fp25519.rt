@@ -286,3 +286,73 @@ pub fn dot(a: &[Fe], b: &[Fe]) -> Fe {
     }
     acc
 }
+
+// Additions for ristretto255 (RFC 9496).
+
+/// The square root of -1 that RFC 9496 calls SQRT_M1.
+pub const SQRT_MINUS_ONE: Fe = Fe([1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133]);
+
+impl Fe {
+    /// `None` unless `b` is the canonical encoding of a value below p, with
+    /// the top bit clear.
+    pub fn from_canonical_bytes(b: &[u8; 32]) -> Option<Fe> {
+        let f = Fe::from_bytes(b);
+        if crate::hmac::ct_eq(&f.to_bytes(), b) { Some(f) } else { None }
+    }
+
+    /// IS_NEGATIVE of RFC 9496: the low bit of the canonical encoding.
+    pub fn is_negative(&self) -> u8 {
+        self.to_bytes()[0] & 1
+    }
+
+    /// `-self` if `c == 1`, `self` if `c == 0`.
+    pub fn negate_if(&self, c: u8) -> Fe {
+        self.select(&self.neg(), c)
+    }
+
+    /// CT_ABS of RFC 9496: whichever of `self` and `-self` is not negative.
+    pub fn abs(&self) -> Fe {
+        self.negate_if(self.is_negative())
+    }
+
+    fn square_times(&self, n: usize) -> Fe {
+        let mut r = *self;
+        for _ in 0..n {
+            r = r.square();
+        }
+        r
+    }
+
+    /// `self^((p-5)/8) = self^(2^252 - 3)`, by the usual addition chain.
+    fn pow_p58(&self) -> Fe {
+        let x2 = self.square();
+        let x9 = x2.square_times(2).mul(self);
+        let x11 = x9.mul(&x2);
+        // eN is self^(2^N - 1).
+        let e5 = x11.square().mul(&x9);
+        let e10 = e5.square_times(5).mul(&e5);
+        let e20 = e10.square_times(10).mul(&e10);
+        let e40 = e20.square_times(20).mul(&e20);
+        let e50 = e40.square_times(10).mul(&e10);
+        let e100 = e50.square_times(50).mul(&e50);
+        let e200 = e100.square_times(100).mul(&e100);
+        let e250 = e200.square_times(50).mul(&e50);
+        e250.square_times(2).mul(self)
+    }
+
+    /// SQRT_RATIO_M1 of RFC 9496 section 4.2: `(1, +sqrt(u/v))` if u/v is a
+    /// square, `(0, +sqrt(SQRT_M1 * u/v))` if not; `(1, 0)` for u = 0 and
+    /// `(0, 0)` for v = 0, u != 0.
+    pub fn sqrt_ratio_m1(u: &Fe, v: &Fe) -> (u8, Fe) {
+        let v3 = v.square().mul(v);
+        let v7 = v3.square().mul(v);
+        let r = u.mul(&v3).mul(&u.mul(&v7).pow_p58());
+        let check = v.mul(&r.square());
+        let minus_u = u.neg();
+        let correct = check.ct_eq(u);
+        let flipped = check.ct_eq(&minus_u);
+        let flipped_i = check.ct_eq(&minus_u.mul(&SQRT_MINUS_ONE));
+        let r = r.select(&r.mul(&SQRT_MINUS_ONE), flipped | flipped_i);
+        (correct | flipped, r.abs())
+    }
+}

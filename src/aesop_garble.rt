@@ -1,0 +1,164 @@
+//! AESOP's garbled AES: authenticated garbling with half gates (Wang,
+//! Ranellucci and Katz, eprint 2017/030; Katz et al., eprint 2018/578), on the
+//! masks of `aesop_prep`.
+//!
+//! Every wire `w` has a secret mask that neither party knows, and the evaluator
+//! learns only masked values. A garbler that changes a table changes what the
+//! evaluator sees for some masked values, so whether the evaluator notices does
+//! not depend on its input. `check_sum` makes it notice: both parties compute
+//! `m`, a random sum over all gates of the tags of
+//! `masked output ^ mask ^ (product of the inputs)`, and the two agree only if
+//! every masked output is right.
+
+use crate::aesop_circuit::{self as circuit, Cipher, Circuit};
+use crate::aesop_cot::{Sid, domain, mask};
+use crate::aesop_prep::{Material, Share, slot};
+use crate::gf128;
+use crate::shake_block::{hash, wide};
+use crate::zeroize::wipe;
+
+/// Each input of each gate has its own tweak.
+fn label_hash(sid: &Sid, label: u128, tweak: u64) -> u128 {
+    wide(&hash(domain::GARBLE, sid, label, &[tweak]), 0)
+}
+
+pub struct Tables {
+    /// Two rows for each gate, in the order of the circuit.
+    pub rows: Vec<[u128; 2]>,
+    /// Bit 1 of the label for masked value 0 of each gate's output. Bit 1 of
+    /// the garbler's delta is 1, so this tells the evaluator the masked value.
+    pub select: Vec<u8>,
+}
+
+struct Garbler<'a> {
+    m: &'a Material,
+    next: usize,
+    out: Tables,
+}
+
+impl<'a> Circuit for Garbler<'a> {
+    /// The label for masked value 0.
+    type Wire = u128;
+    fn xor(&mut self, a: u128, b: u128) -> u128 { a ^ b }
+    fn not(&mut self, a: u128) -> u128 { a ^ self.m.party.delta }
+    fn and(&mut self, a: u128, b: u128) -> u128 {
+        let i = self.next as u64;
+        let j = slot(self.next);
+        self.next += 1;
+        let delta = self.m.party.delta;
+        let sid = &self.m.party.sid;
+        let (a0, a1) = (label_hash(sid, a, 2 * i), label_hash(sid, a ^ delta, 2 * i));
+        let (b0, b1) = (label_hash(sid, b, 2 * i + 1), label_hash(sid, b ^ delta, 2 * i + 1));
+        let row0 = a0 ^ a1 ^ self.m.right[j].times_delta(delta);
+        let row1 = b0 ^ b1 ^ a ^ self.m.left[j].times_delta(delta);
+        let out = a0 ^ b0 ^ self.m.product[j].times_delta(delta) ^ self.m.gate[j].times_delta(delta);
+        self.out.rows.push([row0, row1]);
+        self.out.select.push((out >> 1 & 1) as u8);
+        out
+    }
+}
+
+/// Garbles the circuit from the labels for masked value 0 of the inputs.
+pub fn garble(m: &Material, labels: &[u128]) -> Tables {
+    let ands = m.params.ands();
+    let out = Tables { rows: Vec::with_capacity(ands), select: Vec::with_capacity(ands) };
+    let mut g = Garbler { m, next: 0, out };
+    circuit::encrypt(&mut g, m.params.cipher, labels);
+    g.out
+}
+
+/// The masked values of each gate's inputs and output.
+pub struct Trace {
+    pub gates: Vec<[u8; 3]>,
+    pub outputs: Vec<u8>,
+}
+
+/// A label and its masked value.
+#[derive(Clone, Copy, Default)]
+struct Active {
+    label: u128,
+    value: u8,
+}
+
+struct Evaluator<'a> {
+    m: &'a Material,
+    tables: &'a Tables,
+    gates: Vec<[u8; 3]>,
+}
+
+impl<'a> Circuit for Evaluator<'a> {
+    type Wire = Active;
+    fn xor(&mut self, a: Active, b: Active) -> Active { Active { label: a.label ^ b.label, value: a.value ^ b.value } }
+    fn not(&mut self, a: Active) -> Active { Active { label: a.label, value: a.value ^ 1 } }
+    fn and(&mut self, a: Active, b: Active) -> Active {
+        let n = self.gates.len();
+        let i = n as u64;
+        let j = slot(n);
+        let row = &self.tables.rows[n];
+        let label = label_hash(&self.m.party.sid, a.label, 2 * i)
+            ^ label_hash(&self.m.party.sid, b.label, 2 * i + 1)
+            ^ (row[0] ^ self.m.right[j].tag) & mask(a.value as u128)
+            ^ (row[1] ^ a.label ^ self.m.left[j].tag) & mask(b.value as u128)
+            ^ self.m.product[j].tag
+            ^ self.m.gate[j].tag;
+        let value = (label >> 1 & 1) as u8 ^ self.tables.select[n];
+        self.gates.push([a.value, b.value, value]);
+        Active { label, value }
+    }
+}
+
+/// Evaluates the circuit on one label for each input and the masked values.
+pub fn evaluate(m: &Material, tables: &Tables, labels: &[u128], values: &[u8]) -> Trace {
+    let mut inputs: Vec<Active> = labels.iter().zip(values).map(|(l, v)| Active { label: *l, value: *v }).collect();
+    let mut e = Evaluator { m, tables, gates: Vec::with_capacity(m.params.ands()) };
+    let outputs = circuit::encrypt(&mut e, m.params.cipher, &inputs);
+    wipe(&mut inputs);
+    Trace { gates: e.gates, outputs: outputs.iter().map(|o| o.value).collect() }
+}
+
+struct Public<'a> {
+    claimed: &'a [u8],
+    gates: Vec<[u8; 3]>,
+}
+
+impl<'a> Circuit for Public<'a> {
+    type Wire = u8;
+    fn xor(&mut self, a: u8, b: u8) -> u8 { a ^ b }
+    fn not(&mut self, a: u8) -> u8 { a ^ 1 }
+    fn and(&mut self, a: u8, b: u8) -> u8 {
+        let c = self.claimed[self.gates.len()];
+        self.gates.push([a, b, c]);
+        c
+    }
+}
+
+/// The trace that follows from the masked inputs and what the evaluator claims
+/// for the outputs of the AND gates.
+pub fn replay(cipher: Cipher, values: &[u8], claimed: &[u8]) -> Trace {
+    let mut p = Public { claimed, gates: Vec::with_capacity(claimed.len()) };
+    let outputs = circuit::encrypt(&mut p, cipher, values);
+    Trace { gates: p.gates, outputs }
+}
+
+/// This party's share of the bit times the sum of both deltas.
+fn times_both(s: &Share, delta: u128) -> u128 {
+    s.times_delta(delta) ^ s.tag
+}
+
+/// `m`: this party's sum over all gates. The parties' sums are equal if every
+/// masked output is right, and else differ by a multiple of the sum of the
+/// deltas that is 0 with probability at most `n / 2^128` for `n` gates.
+pub fn check_sum(m: &Material, trace: &Trace, chi: u128) -> u128 {
+    let delta = m.party.delta;
+    let mut sum = 0;
+    for (i, [a, b, c]) in trace.gates.iter().enumerate() {
+        let j = slot(i);
+        let t = delta & mask((a & b ^ c) as u128)
+            ^ times_both(&m.right[j], delta) & mask(*a as u128)
+            ^ times_both(&m.left[j], delta) & mask(*b as u128)
+            ^ times_both(&m.product[j], delta)
+            ^ times_both(&m.gate[j], delta);
+        sum = gf128::mul(sum, chi) ^ t;
+    }
+    sum
+}

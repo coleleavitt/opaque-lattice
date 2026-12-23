@@ -1,0 +1,136 @@
+//! Registration and login with the cascade OPRF (`cascade`): the same
+//! envelope and AKE as the other suites (`opaque::respond_auth`,
+//! `opaque::finish_auth`), with the digests of every OPRF message each way
+//! bound into the transcript. Experimental, like the cascade itself.
+//!
+//! Login, client first (the AKE rides on the first and last OPRF messages):
+//!
+//! ```text
+//!   C -> S  KE1 = First + nonce + ephemeral key     S -> C  Second
+//!   C -> S  Msg3     S -> C  Msg4     C -> S  Msg5     S -> C  Msg6
+//!   C -> S  Msg7     S -> C  Msg8     C -> S  Msg9     S -> C  Msg10
+//!   C -> S  Msg11    S -> C  KE2 = Msg12 + the AKE response
+//!   C -> S  KE3
+//! ```
+
+use crate::aesop::Msg12;
+use crate::cascade::{self, Client, First, Server};
+use crate::ksf::KsfParams;
+use crate::opaque::{self, AuthClient, AuthResponse, ClientLoginResult, Identities, RegistrationRecord, ServerLoginState, ServerSetup, KE3};
+use crate::wire::{Reader, Writer, tag};
+use crate::zeroize::Secret;
+use crate::{mldsa, mlkem};
+
+pub struct KE1 {
+    pub first: First,
+    pub client_nonce: [u8; 32],
+    pub client_ephemeral: [u8; mlkem::EK_LEN],
+}
+
+pub struct KE2 {
+    pub msg12: Msg12,
+    pub auth: AuthResponse,
+}
+
+pub struct RegistrationMsg12 {
+    pub msg12: Msg12,
+    pub server_public_key: [u8; mldsa::PK_LEN],
+}
+
+impl KE1 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::CASCADE_KE1).var(&self.first.to_bytes()).bytes(&self.client_nonce).bytes(&self.client_ephemeral).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<KE1> {
+        let mut r = Reader::new(b, tag::CASCADE_KE1)?;
+        let ke1 = KE1 { first: First::from_bytes(r.var()?)?, client_nonce: r.array()?, client_ephemeral: r.array()? };
+        r.end()?;
+        Some(ke1)
+    }
+}
+
+impl KE2 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::CASCADE_KE2);
+        w.var(&self.msg12.to_bytes());
+        self.auth.write(&mut w);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<KE2> {
+        let mut r = Reader::new(b, tag::CASCADE_KE2)?;
+        let msg12 = Msg12::from_bytes_for(r.var()?, &cascade::PARAMS)?;
+        let auth = AuthResponse::read(&mut r)?;
+        r.end()?;
+        Some(KE2 { msg12, auth })
+    }
+}
+
+impl RegistrationMsg12 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::CASCADE_REGISTRATION).var(&self.msg12.to_bytes()).bytes(&self.server_public_key).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<RegistrationMsg12> {
+        let mut r = Reader::new(b, tag::CASCADE_REGISTRATION)?;
+        let m = RegistrationMsg12 { msg12: Msg12::from_bytes_for(r.var()?, &cascade::PARAMS)?, server_public_key: r.array()? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+/// The client: the cascade OPRF client, the KSF cost, and for login its AKE key pair.
+pub struct LoginClient {
+    pub oprf: Client,
+    ksf: KsfParams,
+    auth: AuthClient,
+}
+
+impl LoginClient {
+    pub fn start(password: &[u8], ksf: KsfParams) -> Option<(LoginClient, KE1)> {
+        let (oprf, first) = Client::start(password)?;
+        let auth = AuthClient::new();
+        let ke1 = KE1 { first, client_nonce: auth.client_nonce, client_ephemeral: auth.ephemeral_ek };
+        Some((LoginClient { oprf, ksf, auth }, ke1))
+    }
+
+    /// `None` on a wrong password or any tampering.
+    pub fn finish(mut self, ke2: &KE2, ids: Identities) -> Option<(KE3, ClientLoginResult)> {
+        let out = Secret(self.oprf.finish(&ke2.msg12)?);
+        let rwd = Secret(crate::ksf::harden(&out[..], self.ksf));
+        let (client, server) = self.oprf.digests.finish();
+        opaque::finish_auth(&self.auth, &rwd, &client, &server, &ke2.auth, ids)
+    }
+
+    /// For registration: the record and export key from the last message.
+    pub fn registration_finish(mut self, m: &RegistrationMsg12, ids: Identities) -> Option<(RegistrationRecord, [u8; 64])> {
+        let out = Secret(self.oprf.finish(&m.msg12)?);
+        Some(opaque::make_record(&out, self.ksf, &m.server_public_key, ids))
+    }
+}
+
+pub struct LoginServer {
+    pub oprf: Server,
+    ke1: ([u8; 32], [u8; mlkem::EK_LEN]),
+}
+
+impl LoginServer {
+    /// Under the credential's keys; for unknown users too, with `opaque::fake_record`.
+    pub fn start(setup: &ServerSetup, credential_id: &[u8], ke1: &KE1) -> Option<(LoginServer, cascade::Second)> {
+        let keys = cascade::derive_keys(&setup.oprf_seed, credential_id)?;
+        let (oprf, second) = Server::start(&keys, &ke1.first)?;
+        Some((LoginServer { oprf, ke1: (ke1.client_nonce, ke1.client_ephemeral) }, second))
+    }
+
+    pub fn ke2(mut self, setup: &ServerSetup, record: &RegistrationRecord, m11: &crate::aesop::Msg11, ids: Identities) -> Option<(ServerLoginState, KE2)> {
+        let msg12 = self.oprf.msg12(m11)?;
+        let (client, server) = self.oprf.digests.finish();
+        let (state, auth) = opaque::respond_auth(setup, record, ids, &client, &server, &self.ke1.0, &self.ke1.1)?;
+        Some((state, KE2 { msg12, auth }))
+    }
+
+    pub fn registration_msg12(mut self, setup: &ServerSetup, m11: &crate::aesop::Msg11) -> Option<RegistrationMsg12> {
+        Some(RegistrationMsg12 { msg12: self.oprf.msg12(m11)?, server_public_key: setup.public_key })
+    }
+}

@@ -1,0 +1,151 @@
+//! The public-key encryption under AESOP's base OT: the K-PKE component of
+//! ML-KEM-512 (FIPS 203, Algorithms 13 to 15) with two changes from section 7.1
+//! of the paper. The matrix seed `rho` is given by the caller, because the OT
+//! takes it from a random oracle, and ciphertexts are compressed with
+//! `(du, dv) = (9, 3)` in place of `(10, 4)`, which gives 672 bytes and a
+//! decryption failure rate of about 2^-59.7.
+//!
+//! The ring arithmetic is `mlkem`'s. Vectors are encoded with 12 bits for each
+//! coefficient, in the NTT domain. This is no KEM: it is only IND-CPA secure.
+
+use crate::keccak::Sponge;
+use crate::mlkem::{self, GAMMAS, Poly, ZERO};
+use crate::zeroize::wipe;
+
+const DU: usize = 9;
+const DV: usize = 3;
+pub const VEC_LEN: usize = 768;
+pub const CT_LEN: usize = 32 * (2 * DU + DV);
+
+pub type Vector = [Poly; 2];
+
+fn dot(a: &Vector, b: &Vector) -> Poly {
+    let mut r = ZERO;
+    for i in 0..128 {
+        let mut even = 0u32;
+        let mut odd = 0u32;
+        for j in 0..2 {
+            let (a0, a1) = (a[j][2 * i], a[j][2 * i + 1]);
+            let (b0, b1) = (b[j][2 * i], b[j][2 * i + 1]);
+            even += a0 * b0 + mlkem::reduce(a1 * b1) * GAMMAS[i];
+            odd += a0 * b1 + a1 * b0;
+        }
+        r[2 * i] = mlkem::reduce(even);
+        r[2 * i + 1] = mlkem::reduce(odd);
+    }
+    r
+}
+
+/// The centered binomial distribution with eta = 3, from `PRF(seed, nonce)`.
+fn noise3(seed: &[u8; 32], nonce: u8) -> Poly {
+    let mut prf = Sponge::shake256();
+    prf.absorb(seed);
+    prf.absorb(&[nonce]);
+    let mut bytes = [0u8; 192];
+    prf.squeeze(&mut bytes);
+    let mut f = ZERO;
+    for i in 0..64 {
+        let mut v = bytes[3 * i] as u32 | (bytes[3 * i + 1] as u32) << 8 | (bytes[3 * i + 2] as u32) << 16;
+        for j in 0..4 {
+            let plus = (v & 1) + (v >> 1 & 1) + (v >> 2 & 1);
+            let minus = (v >> 3 & 1) + (v >> 4 & 1) + (v >> 5 & 1);
+            f[4 * i + j] = mlkem::reduce_once(plus + mlkem::Q - minus);
+            v >>= 6;
+        }
+    }
+    wipe(&mut bytes);
+    f
+}
+
+fn noise3_ntt(seed: &[u8; 32], nonce: u8) -> Vector {
+    let mut v = [noise3(seed, nonce), noise3(seed, nonce + 1)];
+    mlkem::ntt(&mut v[0]);
+    mlkem::ntt(&mut v[1]);
+    v
+}
+
+pub fn encode_vec(v: &Vector) -> [u8; VEC_LEN] {
+    let mut out = [0u8; VEC_LEN];
+    mlkem::encode(&v[0], 12, &mut out[..VEC_LEN / 2]);
+    mlkem::encode(&v[1], 12, &mut out[VEC_LEN / 2..]);
+    out
+}
+
+/// `None` if a coefficient is not reduced.
+pub fn decode_vec(data: &[u8; VEC_LEN]) -> Option<Vector> {
+    let mut v = [ZERO; 2];
+    mlkem::decode(&data[..VEC_LEN / 2], 12, &mut v[0]);
+    mlkem::decode(&data[VEC_LEN / 2..], 12, &mut v[1]);
+    for f in &v {
+        for &c in f {
+            if c >= mlkem::Q {
+                return None;
+            }
+        }
+    }
+    Some(v)
+}
+
+/// The public vector and the secret vector for a matrix seed and a noise seed.
+pub fn keygen(rho: &[u8; 32], sigma: &[u8; 32]) -> (Vector, Vector) {
+    let s = noise3_ntt(sigma, 0);
+    let mut e = noise3_ntt(sigma, 2);
+    let mut t = [ZERO; 2];
+    for i in 0..2 {
+        t[i] = dot(&[mlkem::sample_ntt(rho, 0, i), mlkem::sample_ntt(rho, 1, i)], &s);
+        mlkem::add(&mut t[i], &e[i]);
+        wipe(&mut e[i]);
+    }
+    (t, s)
+}
+
+pub fn encrypt(rho: &[u8; 32], t: &Vector, m: &[u8; 32], coins: &[u8; 32]) -> [u8; CT_LEN] {
+    let mut ct = [0u8; CT_LEN];
+    let mut y = noise3_ntt(coins, 0);
+    let mut noise = ZERO;
+    for i in 0..2 {
+        let mut u = dot(&[mlkem::sample_ntt(rho, i, 0), mlkem::sample_ntt(rho, i, 1)], &y);
+        mlkem::inverse_ntt(&mut u);
+        mlkem::sample_noise(coins, 2 + i, &mut noise);
+        mlkem::add(&mut u, &noise);
+        mlkem::compress(&mut u, DU);
+        mlkem::encode(&u, DU, &mut ct[32 * DU * i..32 * DU * (i + 1)]);
+    }
+    let mut v = dot(t, &y);
+    mlkem::inverse_ntt(&mut v);
+    mlkem::sample_noise(coins, 4, &mut noise);
+    mlkem::add(&mut v, &noise);
+    let mut message = ZERO;
+    mlkem::decode(m, 1, &mut message);
+    mlkem::decompress(&mut message, 1);
+    mlkem::add(&mut v, &message);
+    mlkem::compress(&mut v, DV);
+    mlkem::encode(&v, DV, &mut ct[64 * DU..]);
+    wipe(&mut y[0]);
+    wipe(&mut y[1]);
+    wipe(&mut noise);
+    wipe(&mut message);
+    ct
+}
+
+/// Every ciphertext decrypts to something.
+pub fn decrypt(s: &Vector, ct: &[u8; CT_LEN]) -> [u8; 32] {
+    let mut u = [ZERO; 2];
+    for i in 0..2 {
+        mlkem::decode(&ct[32 * DU * i..32 * DU * (i + 1)], DU, &mut u[i]);
+        mlkem::decompress(&mut u[i], DU);
+        mlkem::ntt(&mut u[i]);
+    }
+    let mut product = dot(s, &u);
+    mlkem::inverse_ntt(&mut product);
+    let mut f = ZERO;
+    mlkem::decode(&ct[64 * DU..], DV, &mut f);
+    mlkem::decompress(&mut f, DV);
+    mlkem::sub(&mut f, &product);
+    mlkem::compress(&mut f, 1);
+    let mut m = [0u8; 32];
+    mlkem::encode(&f, 1, &mut m);
+    wipe(&mut product);
+    wipe(&mut f);
+    m
+}

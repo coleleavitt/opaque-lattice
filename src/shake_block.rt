@@ -1,0 +1,30 @@
+//! SHAKE128 for inputs and outputs of one block, which is one call of
+//! Keccak-f[1600]. In AESOP each party makes about 330,000 of them.
+
+use crate::keccak::keccak_f;
+
+/// The 64-bit words in an output block.
+pub const OUTPUT_WORDS: usize = 21;
+
+/// A key, tag, label or seed under a hash: SHAKE128 of the words
+/// `domain || sid || x || tweak`, little endian. The tweak has at most 13 words.
+/// The first `OUTPUT_WORDS` words of the result are the output.
+#[inline]
+pub fn hash(domain: u64, sid: &[u64; 4], x: u128, tweak: &[u64]) -> [u64; 25] {
+    let mut a = [0u64; 25];
+    a[0] = domain;
+    a[1..5].copy_from_slice(sid);
+    a[5] = x as u64;
+    a[6] = (x >> 64) as u64;
+    a[7..7 + tweak.len()].copy_from_slice(tweak);
+    a[7 + tweak.len()] = 0x1f;
+    a[OUTPUT_WORDS - 1] ^= 1 << 63;
+    keccak_f(&mut a);
+    a
+}
+
+/// Words `i` and `i + 1` of an output as one value.
+#[inline(always)]
+pub fn wide(s: &[u64], i: usize) -> u128 {
+    s[i] as u128 | (s[i + 1] as u128) << 64
+}

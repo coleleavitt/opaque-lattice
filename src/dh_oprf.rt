@@ -1,0 +1,177 @@
+//! OPRF(ristretto255, SHA-512) of RFC 9497 in the base mode 0x00: 2HashDH,
+//! `F_k(x) = SHA-512(x, k * H(x))`. Two messages of 33 bytes with their tags.
+//!
+//! Classical: the blinding hides the input from the server perfectly, but
+//! the key falls to an attacker who can compute discrete logarithms. It is
+//! meant as the first stage in front of a post-quantum OPRF.
+//!
+//! The base mode proves nothing about the key: a client cannot tell which
+//! key the server used.
+
+use crate::ristretto::{Point, expand_message_xmd};
+use crate::scalar25519::Scalar;
+use crate::sha512::Sha512;
+use crate::wire::{Reader, Writer, tag};
+use crate::zeroize::wipe;
+
+// The context string is "OPRFV1-" || 0x00 || "-" || "ristretto255-SHA512".
+const DST_GROUP: &[u8] = b"HashToGroup-OPRFV1-\x00-ristretto255-SHA512";
+/// DeriveKeyPair calls HashToScalar with this DST in place of the default.
+const DST_DERIVE: &[u8] = b"DeriveKeyPairOPRFV1-\x00-ristretto255-SHA512";
+
+pub const OUTPUT_LEN: usize = 64;
+/// Inputs and key infos carry a two-byte length.
+pub const MAX_INPUT: usize = 65535;
+
+/// The server's key, never zero.
+pub struct Key {
+    pub(crate) k: Scalar,
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        self.k.wipe();
+    }
+}
+
+/// The client's secret between `blind` and `finalize`, never zero.
+pub struct Blind {
+    pub(crate) r: Scalar,
+}
+
+impl Drop for Blind {
+    fn drop(&mut self) {
+        self.r.wipe();
+    }
+}
+
+/// Client to server. The bytes are checked in `blind_evaluate`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlindedElement(pub [u8; 32]);
+
+/// Server to client. The bytes are checked in `finalize`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EvaluatedElement(pub [u8; 32]);
+
+fn element_from_bytes(b: &[u8], tag: u8) -> Option<[u8; 32]> {
+    let mut r = Reader::new(b, tag)?;
+    let e = r.array()?;
+    r.end()?;
+    Some(e)
+}
+
+impl BlindedElement {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::DH_BLINDED).bytes(&self.0).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<BlindedElement> {
+        Some(BlindedElement(element_from_bytes(b, tag::DH_BLINDED)?))
+    }
+}
+
+impl EvaluatedElement {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::DH_EVALUATED).bytes(&self.0).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<EvaluatedElement> {
+        Some(EvaluatedElement(element_from_bytes(b, tag::DH_EVALUATED)?))
+    }
+}
+
+/// DeserializeElement of RFC 9497: a valid encoding, and not the identity.
+fn deserialize(b: &[u8; 32]) -> Option<Point> {
+    let p = Point::decode(b)?;
+    if p.is_identity() { None } else { Some(p) }
+}
+
+/// `None` for an input that is too long or that hashes to the identity,
+/// which happens with probability 2^-252.
+fn hash_input(input: &[u8]) -> Option<Point> {
+    if input.len() > MAX_INPUT {
+        return None;
+    }
+    let p = Point::hash_to_group(input, DST_GROUP);
+    if p.is_identity() { None } else { Some(p) }
+}
+
+fn output(input: &[u8], n: &Point) -> [u8; OUTPUT_LEN] {
+    let mut element = n.encode();
+    let mut h = Sha512::new();
+    h.update(&(input.len() as u16).to_be_bytes());
+    h.update(input);
+    h.update(&32u16.to_be_bytes());
+    h.update(&element);
+    h.update(b"Finalize");
+    let mut out = [0u8; OUTPUT_LEN];
+    h.finish(&mut out);
+    wipe(&mut element);
+    out
+}
+
+/// DeriveKeyPair, without the public key. The RFC's seed has 32 bytes; its
+/// hash takes any length. `None` for an info over `MAX_INPUT` bytes.
+pub fn derive_key_from_seed(seed: &[u8], info: &[u8]) -> Option<Key> {
+    if info.len() > MAX_INPUT {
+        return None;
+    }
+    let len = (info.len() as u16).to_be_bytes();
+    for counter in 0..=255u8 {
+        let mut wide = expand_message_xmd(&[seed, &len, info, &[counter]], DST_DERIVE);
+        let k = Scalar::from_wide(&wide);
+        wipe(&mut wide);
+        if !k.is_zero() {
+            return Some(Key { k });
+        }
+    }
+    None
+}
+
+/// The key for one credential.
+pub fn derive_key(oprf_seed: &[u8; 64], credential_id: &[u8]) -> Option<Key> {
+    derive_key_from_seed(oprf_seed, credential_id)
+}
+
+/// Client, first step.
+pub fn blind(input: &[u8]) -> Option<(Blind, BlindedElement)> {
+    blind_with(input, Scalar::random_nonzero())
+}
+
+/// `blind` with a chosen nonzero scalar, for test vectors.
+pub(crate) fn blind_with(input: &[u8], r: Scalar) -> Option<(Blind, BlindedElement)> {
+    let mut p = hash_input(input)?;
+    let e = p.mul(&r).encode();
+    p.wipe();
+    Some((Blind { r }, BlindedElement(e)))
+}
+
+/// Server. `None` for an invalid encoding and for the identity.
+pub fn blind_evaluate(key: &Key, blinded: &BlindedElement) -> Option<EvaluatedElement> {
+    let p = deserialize(&blinded.0)?;
+    Some(EvaluatedElement(p.mul(&key.k).encode()))
+}
+
+/// Client, last step. `None` for an invalid encoding and for the identity.
+pub fn finalize(input: &[u8], blind: &Blind, evaluated: &EvaluatedElement) -> Option<[u8; OUTPUT_LEN]> {
+    if input.len() > MAX_INPUT {
+        return None;
+    }
+    let p = deserialize(&evaluated.0)?;
+    let mut inverse = blind.r.invert();
+    let mut n = p.mul(&inverse);
+    inverse.wipe();
+    let out = output(input, &n);
+    n.wipe();
+    Some(out)
+}
+
+/// The PRF in the clear: what the protocol computes, for who has the key.
+pub fn eval(key: &Key, input: &[u8]) -> Option<[u8; OUTPUT_LEN]> {
+    let mut p = hash_input(input)?;
+    let mut n = p.mul(&key.k);
+    p.wipe();
+    let out = output(input, &n);
+    n.wipe();
+    Some(out)
+}

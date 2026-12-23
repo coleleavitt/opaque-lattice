@@ -1,0 +1,369 @@
+//! The cascade OPRF: a classical 2HashDH stage feeding the post-quantum
+//! AESOP OPRF. Experimental: this composition has no published proof.
+//!
+//! `D = 2HashDH_kd(pw)` (RFC 9497, ristretto255), then
+//! `F(pw) = SHA-512(label || pw || D || AESOP_ka(D))`.
+//!
+//! The design comes from a red-team review of a parallel combiner, building
+//! on Faller, Fischlin, Hardt and Hesse, "Combining Oblivious Pseudorandom
+//! Functions" (eprint 2025/1084). What it is meant to give over AESOP alone,
+//! for about 66 extra bytes and no extra round:
+//!
+//! - **Password privacy against anyone but the real server**: AESOP's input
+//!   is `D`, not the password. If AESOP's privacy fails (a protocol bug, or
+//!   recorded traffic plus a later break of ML-KEM), the attacker learns `D`,
+//!   which is a PRF output under the server's DH key. Testing a password
+//!   guess against it needs `kd`. So privacy holds if AESOP is private OR
+//!   discrete log is hard. The real server holds `kd` and the record anyway.
+//! - **Server-key security**: computing `F` needs both keys, so a malicious
+//!   client must break AESOP AND the DH stage (one-more DH): security holds
+//!   if either holds.
+//!
+//! What it does not give: a standard UC OPRF (sequential composition makes
+//! sessions linkable through `D`; in an aPAKE the username links them
+//! anyway), security against a quantum attacker who also breaks AESOP, and
+//! verifiability of the DH stage (RFC 9497 mode 0): a server that answers the
+//! DH stage wrongly just makes the output wrong, and the login fails.
+//!
+//! Messages: the DH request and response ride on AESOP's messages 1 and 2;
+//! the client finishes `D` before AESOP's first input-dependent message (9).
+
+use crate::aesop_circuit::Cipher;
+use crate::aesop_prep::Params;
+use crate::aesop::{self, Msg1, Msg10, Msg11, Msg12, Msg2, Msg3, Msg4, Msg5, Msg6, Msg7, Msg8, Msg9};
+use crate::dh_oprf::{self, BlindedElement, EvaluatedElement};
+use crate::wire::{Reader, Writer, tag};
+use crate::zeroize::{Secret, SecretVec};
+use crate::{hkdf, keccak, sha512};
+
+/// AESOP with AES-256, for about 128 bits of key strength against Grover
+/// (the paper uses AES-128), and the paper's 2^-40 statistical security: a
+/// cheating party is caught except with that probability, and every attempt
+/// costs a visible failed login. Measured: 991 KB, against 774 KB for the
+/// paper's parameters and 1,484 KB with 2^-64 as well.
+pub const PARAMS: Params = Params { cipher: Cipher::Aes256, count: 1, statistical: 40 };
+
+pub struct Keys {
+    pub dh: dh_oprf::Key,
+    pub aesop: aesop::Key,
+}
+
+fn sub_seed(oprf_seed: &[u8; 64], label: &[u8]) -> Secret<64> {
+    let prk = Secret(hkdf::extract(b"opaque-lattice/cascade/v1", oprf_seed));
+    Secret(hkdf::expand(&prk[..], label, 64).try_into().unwrap())
+}
+
+/// Two independent per-credential keys from one OPRF seed.
+pub fn derive_keys(oprf_seed: &[u8; 64], credential_id: &[u8]) -> Option<Keys> {
+    Some(Keys {
+        dh: dh_oprf::derive_key(&sub_seed(oprf_seed, b"dh"), credential_id)?,
+        aesop: aesop::derive_key_for(Cipher::Aes256, &sub_seed(oprf_seed, b"aesop"), credential_id),
+    })
+}
+
+fn combine(password: &[u8], d: &[u8; 64], aesop_out: &[u8; 64]) -> [u8; 64] {
+    let mut h = sha512::Sha512::new();
+    h.update(b"opaque-lattice/cascade/finalize/v1");
+    h.update(&(password.len() as u64).to_be_bytes());
+    h.update(password);
+    h.update(d);
+    h.update(aesop_out);
+    let mut out = [0u8; 64];
+    h.finish(&mut out);
+    out
+}
+
+/// The PRF with both keys in the clear.
+pub fn eval(keys: &Keys, password: &[u8]) -> Option<[u8; 64]> {
+    let d = Secret(dh_oprf::eval(&keys.dh, password)?);
+    Some(combine(password, &d, &aesop::eval(&keys.aesop, &d[..])))
+}
+
+/// The stages composed from separately given keys, for the tests.
+pub fn eval_split(dh: &dh_oprf::Key, ka: &aesop::Key, password: &[u8]) -> Option<[u8; 64]> {
+    let d = Secret(dh_oprf::eval(dh, password)?);
+    Some(combine(password, &d, &aesop::eval(ka, &d[..])))
+}
+
+// ---------------- messages 1 and 2 ----------------
+
+pub struct First {
+    pub aesop: Msg1,
+    pub dh: BlindedElement,
+}
+
+pub struct Second {
+    pub aesop: Msg2,
+    pub dh: EvaluatedElement,
+}
+
+impl First {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::CASCADE_FIRST).var(&self.aesop.to_bytes()).var(&self.dh.to_bytes()).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<First> {
+        let mut r = Reader::new(b, tag::CASCADE_FIRST)?;
+        let m = First { aesop: Msg1::from_bytes_for(r.var()?, &PARAMS)?, dh: BlindedElement::from_bytes(r.var()?)? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Second {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::CASCADE_SECOND).var(&self.aesop.to_bytes()).var(&self.dh.to_bytes()).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Second> {
+        let mut r = Reader::new(b, tag::CASCADE_SECOND)?;
+        let m = Second { aesop: Msg2::from_bytes(r.var()?)?, dh: EvaluatedElement::from_bytes(r.var()?)? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+// ---------------- transcript digests ----------------
+
+/// Running SHA3-256 digests of each side's messages, for the AKE.
+pub struct Digests {
+    client: keccak::Sponge,
+    server: keccak::Sponge,
+}
+
+impl Digests {
+    fn new() -> Digests {
+        let mut client = keccak::Sponge::sha3_256();
+        client.absorb(b"opaque-lattice/cascade/client/v1");
+        let mut server = keccak::Sponge::sha3_256();
+        server.absorb(b"opaque-lattice/cascade/server/v1");
+        Digests { client, server }
+    }
+
+    fn add(sponge: &mut keccak::Sponge, bytes: &[u8]) {
+        sponge.absorb(&(bytes.len() as u64).to_be_bytes());
+        sponge.absorb(bytes);
+    }
+
+    pub fn finish(&self) -> ([u8; 32], [u8; 32]) {
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        self.client.clone().squeeze(&mut a);
+        self.server.clone().squeeze(&mut b);
+        (a, b)
+    }
+}
+
+// ---------------- client ----------------
+
+enum ClientStage {
+    S1(aesop::Client1),
+    S2(aesop::Client2),
+    S3(aesop::Client3),
+    S4(aesop::Client4),
+    S6(aesop::Client6),
+    S7(aesop::Client7),
+    Done,
+}
+
+pub struct Client {
+    password: SecretVec,
+    blind: Option<dh_oprf::Blind>,
+    d: Option<Secret<64>>,
+    stage: ClientStage,
+    pub digests: Digests,
+}
+
+impl Client {
+    /// `None` only for a password longer than 65,535 bytes (RFC 9497).
+    pub fn start(password: &[u8]) -> Option<(Client, First)> {
+        let (blind, dh) = dh_oprf::blind(password)?;
+        let (c1, m1) = aesop::client_start_for(PARAMS, None);
+        let first = First { aesop: m1, dh };
+        let mut digests = Digests::new();
+        Digests::add(&mut digests.client, &first.to_bytes());
+        Some((Client { password: SecretVec(password.to_vec()), blind: Some(blind), d: None, stage: ClientStage::S1(c1), digests }, first))
+    }
+
+    fn take(&mut self) -> ClientStage {
+        std::mem::replace(&mut self.stage, ClientStage::Done)
+    }
+
+    pub fn msg3(&mut self, m2: &Second) -> Option<Msg3> {
+        Digests::add(&mut self.digests.server, &m2.to_bytes());
+        let ClientStage::S1(c1) = self.take() else { return None };
+        let blind = self.blind.take()?;
+        self.d = Some(Secret(dh_oprf::finalize(&self.password, &blind, &m2.dh)?));
+        let (c2, m3) = aesop::client_trees(c1, &m2.aesop)?;
+        Digests::add(&mut self.digests.client, &m3.to_bytes());
+        self.stage = ClientStage::S2(c2);
+        Some(m3)
+    }
+
+    pub fn msg5(&mut self, m4: &Msg4) -> Option<Msg5> {
+        Digests::add(&mut self.digests.server, &m4.to_bytes());
+        let ClientStage::S2(c2) = self.take() else { return None };
+        let (c3, m5) = aesop::client_rows(c2, m4)?;
+        Digests::add(&mut self.digests.client, &m5.to_bytes());
+        self.stage = ClientStage::S3(c3);
+        Some(m5)
+    }
+
+    pub fn msg7(&mut self, m6: &Msg6) -> Option<Msg7> {
+        Digests::add(&mut self.digests.server, &m6.to_bytes());
+        let ClientStage::S3(c3) = self.take() else { return None };
+        let (c4, m7) = aesop::client_open(c3, m6)?;
+        Digests::add(&mut self.digests.client, &m7.to_bytes());
+        self.stage = ClientStage::S4(c4);
+        Some(m7)
+    }
+
+    /// Checks AESOP's whole preprocessing, then sends the first message that
+    /// depends on the input, which is `D`, not the password.
+    pub fn msg9(&mut self, m8: Msg8) -> Option<Msg9> {
+        Digests::add(&mut self.digests.server, &m8.to_bytes());
+        let ClientStage::S4(c4) = self.take() else { return None };
+        let ready = aesop::client_check(c4, m8)?;
+        let (c6, m9) = aesop::client_input(ready, &self.d.as_ref()?[..]);
+        Digests::add(&mut self.digests.client, &m9.to_bytes());
+        self.stage = ClientStage::S6(c6);
+        Some(m9)
+    }
+
+    pub fn msg11(&mut self, m10: &Msg10) -> Option<Msg11> {
+        Digests::add(&mut self.digests.server, &m10.to_bytes());
+        let ClientStage::S6(c6) = self.take() else { return None };
+        let (c7, m11) = aesop::client_evaluate(c6, m10);
+        Digests::add(&mut self.digests.client, &m11.to_bytes());
+        self.stage = ClientStage::S7(c7);
+        Some(m11)
+    }
+
+    /// The OPRF output. `None` if the server cheated in AESOP.
+    pub fn finish(&mut self, m12: &Msg12) -> Option<[u8; 64]> {
+        Digests::add(&mut self.digests.server, &m12.to_bytes());
+        let ClientStage::S7(c7) = self.take() else { return None };
+        let aesop_out = Secret(aesop::client_finish(c7, m12)?);
+        Some(combine(&self.password, self.d.as_ref()?, &aesop_out))
+    }
+}
+
+// ---------------- server ----------------
+
+enum ServerStage {
+    S1(aesop::Server1),
+    S2(aesop::Server2),
+    S3(aesop::Server3),
+    S4(aesop::Server4),
+    S5(aesop::Server5),
+    Done,
+}
+
+pub struct Server {
+    stage: ServerStage,
+    pub digests: Digests,
+}
+
+impl Server {
+    /// `None` if the DH element is invalid.
+    pub fn start(keys: &Keys, m1: &First) -> Option<(Server, Second)> {
+        // The client names AESOP's parameters; accept only ours, so it can
+        // neither weaken them nor make `aesop::server_start` panic.
+        if m1.aesop.params != PARAMS {
+            return None;
+        }
+        let mut digests = Digests::new();
+        Digests::add(&mut digests.client, &m1.to_bytes());
+        let dh = dh_oprf::blind_evaluate(&keys.dh, &m1.dh)?;
+        let (s1, m2) = aesop::server_start(&keys.aesop, &m1.aesop);
+        let second = Second { aesop: m2, dh };
+        Digests::add(&mut digests.server, &second.to_bytes());
+        Some((Server { stage: ServerStage::S1(s1), digests }, second))
+    }
+
+    fn take(&mut self) -> ServerStage {
+        std::mem::replace(&mut self.stage, ServerStage::Done)
+    }
+
+    pub fn msg4(&mut self, m3: &Msg3) -> Option<Msg4> {
+        Digests::add(&mut self.digests.client, &m3.to_bytes());
+        let ServerStage::S1(s) = self.take() else { return None };
+        let (s, m) = aesop::server_trees(s, m3)?;
+        Digests::add(&mut self.digests.server, &m.to_bytes());
+        self.stage = ServerStage::S2(s);
+        Some(m)
+    }
+
+    pub fn msg6(&mut self, m5: &Msg5) -> Option<Msg6> {
+        Digests::add(&mut self.digests.client, &m5.to_bytes());
+        let ServerStage::S2(s) = self.take() else { return None };
+        let (s, m) = aesop::server_products(s, m5)?;
+        Digests::add(&mut self.digests.server, &m.to_bytes());
+        self.stage = ServerStage::S3(s);
+        Some(m)
+    }
+
+    pub fn msg8(&mut self, m7: &Msg7) -> Option<Msg8> {
+        Digests::add(&mut self.digests.client, &m7.to_bytes());
+        let ServerStage::S3(s) = self.take() else { return None };
+        let (s, m) = aesop::server_garble(s, m7)?;
+        Digests::add(&mut self.digests.server, &m.to_bytes());
+        self.stage = ServerStage::S4(s);
+        Some(m)
+    }
+
+    pub fn msg10(&mut self, m9: &Msg9) -> Option<Msg10> {
+        Digests::add(&mut self.digests.client, &m9.to_bytes());
+        let ServerStage::S4(s) = self.take() else { return None };
+        let (s, m) = aesop::server_labels(s, m9);
+        Digests::add(&mut self.digests.server, &m.to_bytes());
+        self.stage = ServerStage::S5(s);
+        Some(m)
+    }
+
+    pub fn msg12(&mut self, m11: &Msg11) -> Option<Msg12> {
+        Digests::add(&mut self.digests.client, &m11.to_bytes());
+        let ServerStage::S5(s) = self.take() else { return None };
+        let m = aesop::server_finish(s, m11)?;
+        Digests::add(&mut self.digests.server, &m.to_bytes());
+        Some(m)
+    }
+}
+
+/// Both parties through every message, as bytes. Returns the client's output
+/// and the size of each message.
+pub fn run_local(keys: &Keys, password: &[u8]) -> (Option<[u8; 64]>, Vec<usize>) {
+    let mut sizes = Vec::new();
+    let mut go = || -> Option<[u8; 64]> {
+        let (mut c, m1) = Client::start(password)?;
+        let m1 = First::from_bytes(&m1.to_bytes())?;
+        sizes.push(m1.to_bytes().len());
+        let (mut s, m2) = Server::start(keys, &m1)?;
+        let m2 = Second::from_bytes(&m2.to_bytes())?;
+        sizes.push(m2.to_bytes().len());
+        let m3 = c.msg3(&m2)?;
+        sizes.push(m3.to_bytes().len());
+        let m4 = s.msg4(&Msg3::from_bytes_for(&m3.to_bytes(), &PARAMS)?)?;
+        let m4 = Msg4::from_bytes_for(&m4.to_bytes(), &PARAMS, false)?;
+        sizes.push(m4.to_bytes().len());
+        let m5 = c.msg5(&m4)?;
+        sizes.push(m5.to_bytes().len());
+        let m6 = s.msg6(&Msg5::from_bytes_for(&m5.to_bytes(), &PARAMS)?)?;
+        sizes.push(m6.to_bytes().len());
+        let m7 = c.msg7(&Msg6::from_bytes_for(&m6.to_bytes(), &PARAMS)?)?;
+        sizes.push(m7.to_bytes().len());
+        let m8 = s.msg8(&Msg7::from_bytes_for(&m7.to_bytes(), &PARAMS)?)?;
+        let m8_bytes = m8.to_bytes();
+        sizes.push(m8_bytes.len());
+        let m9 = c.msg9(Msg8::from_bytes_for(&m8_bytes, &PARAMS, false)?)?;
+        sizes.push(m9.to_bytes().len());
+        let m10 = s.msg10(&Msg9::from_bytes_for(&m9.to_bytes(), &PARAMS)?)?;
+        sizes.push(m10.to_bytes().len());
+        let m11 = c.msg11(&Msg10::from_bytes_for(&m10.to_bytes(), &PARAMS)?)?;
+        sizes.push(m11.to_bytes().len());
+        let m12 = s.msg12(&Msg11::from_bytes_for(&m11.to_bytes(), &PARAMS)?)?;
+        sizes.push(m12.to_bytes().len());
+        c.finish(&Msg12::from_bytes_for(&m12.to_bytes(), &PARAMS)?)
+    };
+    let out = go();
+    (out, sizes)
+}

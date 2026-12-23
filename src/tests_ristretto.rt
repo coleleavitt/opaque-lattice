@@ -1,0 +1,176 @@
+use crate::dh_oprf::{self as dh, BlindedElement, EvaluatedElement};
+use crate::fp25519::Fe;
+use crate::hex;
+use crate::ristretto::Point;
+use crate::rng;
+use crate::scalar25519::Scalar;
+use crate::vectors_ristretto as v;
+use std::time::Instant;
+
+fn b32(s: &str) -> [u8; 32] {
+    hex::decode(s).try_into().unwrap()
+}
+
+fn b64(s: &str) -> [u8; 64] {
+    hex::decode(s).try_into().unwrap()
+}
+
+fn scalar(s: &str) -> Scalar {
+    Scalar::from_canonical_bytes(&b32(s)).unwrap()
+}
+
+fn small(n: u8) -> Scalar {
+    let mut b = [0u8; 32];
+    b[0] = n;
+    Scalar::from_canonical_bytes(&b).unwrap()
+}
+
+fn group(check: &mut dyn FnMut(&str, bool)) {
+    for (i, (u, w, square, r)) in v::SQRT_RATIO.iter().enumerate() {
+        let (s, root) = Fe::sqrt_ratio_m1(&Fe::from_bytes(&b32(u)), &Fe::from_bytes(&b32(w)));
+        check(&format!("rfc9496 A.4 sqrt_ratio_m1 {i}"), s == *square && root.to_bytes() == b32(r));
+    }
+
+    let g = Point::generator();
+    let mut p = Point::identity();
+    for (i, e) in v::MULTIPLES.iter().enumerate() {
+        let e = b32(e);
+        check(&format!("rfc9496 A.1 {i} B by addition"), p.encode() == e);
+        check(&format!("rfc9496 A.1 {i} B by scalar multiplication"), Point::mul_generator(&small(i as u8)).encode() == e);
+        check(&format!("rfc9496 A.1 {i} B decodes"), matches!(Point::decode(&e), Some(q) if q.equals(&p) && q.encode() == e));
+        p = p.add(&g);
+    }
+    let mut distinct = true;
+    for i in 0..16 {
+        for j in 0..16 {
+            let (a, b) = (Point::decode(&b32(v::MULTIPLES[i])).unwrap(), Point::decode(&b32(v::MULTIPLES[j])).unwrap());
+            distinct &= a.equals(&b) == (i == j);
+        }
+    }
+    check("ristretto equality tells the multiples apart", distinct);
+
+    for (i, (why, e)) in v::INVALID.iter().enumerate() {
+        check(&format!("rfc9496 A.2 rejects {i} ({why})"), Point::decode(&b32(e)).is_none());
+    }
+    for (i, (input, e)) in v::DERIVED.iter().enumerate() {
+        check(&format!("rfc9496 A.3 element derivation {i}"), Point::from_uniform_bytes(&b64(input)).encode() == b32(e));
+    }
+
+    let p = Point::from_uniform_bytes(&rng::bytes());
+    let q = Point::from_uniform_bytes(&rng::bytes());
+    let (a, b) = (Scalar::random_nonzero(), Scalar::random_nonzero());
+    check("ristretto double = add to itself", p.double().equals(&p.add(&p)));
+    check("ristretto p + q - q = p", p.add(&q).sub(&q).equals(&p) && !p.add(&q).equals(&p));
+    check("ristretto p - p is the identity", p.sub(&p).is_identity() && !p.is_identity());
+    check("ristretto (a + b) p = a p + b p", p.mul(&a.add(&b)).equals(&p.mul(&a).add(&p.mul(&b))));
+    check("ristretto a (b p) = (a b) p", p.mul(&b).mul(&a).equals(&p.mul(&a.mul(&b))));
+    // l - 1, the largest scalar: every window of the ladder is used.
+    let minus_one = scalar(v::SCALAR_WIDE[2].1);
+    check("ristretto (l - 1) p = -p", p.mul(&minus_one).equals(&p.neg()));
+}
+
+fn scalars(check: &mut dyn FnMut(&str, bool)) {
+    for (i, (wide, reduced, inverse)) in v::SCALAR_WIDE.iter().enumerate() {
+        let s = Scalar::from_wide(&b64(wide));
+        check(&format!("scalar wide reduction {i}"), s.to_bytes() == b32(reduced) && s.is_zero() == (b32(reduced) == [0; 32]));
+        check(&format!("scalar inverse {i}"), s.invert().to_bytes() == b32(inverse));
+    }
+    for (i, (a, b, sum, product)) in v::SCALAR_OPS.iter().enumerate() {
+        let (a, b) = (scalar(a), scalar(b));
+        check(&format!("scalar add and mul {i}"), a.add(&b).to_bytes() == b32(sum) && a.mul(&b).to_bytes() == b32(product));
+    }
+    check("scalar rejects values from l up", v::SCALAR_INVALID.iter().all(|s| Scalar::from_canonical_bytes(&b32(s)).is_none()));
+}
+
+fn oprf(check: &mut dyn FnMut(&str, bool)) {
+    let key = dh::derive_key_from_seed(&hex::decode(v::SEED), &hex::decode(v::KEY_INFO)).unwrap();
+    check("rfc9497 A.1.1 DeriveKeyPair", key.k.to_bytes() == b32(v::SK));
+    for (i, (input, r, blinded, evaluated, output)) in v::OPRF.iter().enumerate() {
+        let n = i + 1;
+        let input = hex::decode(input);
+        let (st, m1) = dh::blind_with(&input, scalar(r)).unwrap();
+        check(&format!("rfc9497 A.1.1.{n} Blind"), m1.0 == b32(blinded));
+        let m2 = dh::blind_evaluate(&key, &BlindedElement(b32(blinded)));
+        check(&format!("rfc9497 A.1.1.{n} BlindEvaluate"), m2 == Some(EvaluatedElement(b32(evaluated))));
+        let out = dh::finalize(&input, &st, &EvaluatedElement(b32(evaluated)));
+        check(&format!("rfc9497 A.1.1.{n} Finalize"), out == Some(b64(output)));
+        check(&format!("rfc9497 A.1.1.{n} Evaluate"), dh::eval(&key, &input) == Some(b64(output)));
+    }
+
+    let seed: [u8; 64] = rng::bytes();
+    let key = dh::derive_key(&seed, b"alice").unwrap();
+    let mut same = true;
+    let mut fresh = true;
+    for input in [&b""[..], &b"hunter2"[..], &[7u8; 1000][..], &[1u8; dh::MAX_INPUT][..]] {
+        let (st, m1) = dh::blind(input).unwrap();
+        let m1 = BlindedElement::from_bytes(&m1.to_bytes()).unwrap();
+        let m2 = dh::blind_evaluate(&key, &m1).unwrap();
+        let m2 = EvaluatedElement::from_bytes(&m2.to_bytes()).unwrap();
+        let out = dh::finalize(input, &st, &m2);
+        same &= out.is_some() && out == dh::eval(&key, input);
+        fresh &= dh::blind(input).unwrap().1 != m1;
+    }
+    check("dh oprf oblivious evaluation = eval in the clear", same);
+    check("dh oprf blinds afresh each time", fresh);
+    let of_alice = dh::eval(&key, b"hunter2");
+    check("dh oprf output depends on the input", of_alice != dh::eval(&key, b"hunter3"));
+    check("dh oprf output depends on the credential id", of_alice != dh::eval(&dh::derive_key(&seed, b"bob").unwrap(), b"hunter2"));
+    check("dh oprf output depends on the seed", of_alice != dh::eval(&dh::derive_key(&rng::bytes(), b"alice").unwrap(), b"hunter2"));
+
+    let (st, m1) = dh::blind(b"pw").unwrap();
+    let identity = [0u8; 32];
+    check("dh oprf server refuses the identity", dh::blind_evaluate(&key, &BlindedElement(identity)).is_none());
+    check("dh oprf client refuses the identity", dh::finalize(b"pw", &st, &EvaluatedElement(identity)).is_none());
+    check("dh oprf server refuses invalid encodings", v::INVALID.iter().all(|e| dh::blind_evaluate(&key, &BlindedElement(b32(e.1))).is_none()));
+    check("dh oprf client refuses invalid encodings", v::INVALID.iter().all(|e| dh::finalize(b"pw", &st, &EvaluatedElement(b32(e.1))).is_none()));
+    let long = vec![0u8; dh::MAX_INPUT + 1];
+    let m2 = dh::blind_evaluate(&key, &m1).unwrap();
+    check(
+        "dh oprf refuses inputs over 65535 bytes",
+        dh::blind(&long).is_none() && dh::eval(&key, &long).is_none() && dh::finalize(&long, &st, &m2).is_none() && dh::derive_key(&seed, &long).is_none(),
+    );
+
+    let bytes = m1.to_bytes();
+    let mut longer = bytes.clone();
+    longer.push(0);
+    check(
+        "dh oprf messages: 33 bytes, other lengths and tags refused",
+        bytes.len() == 33
+            && BlindedElement::from_bytes(&bytes) == Some(m1)
+            && BlindedElement::from_bytes(&longer).is_none()
+            && BlindedElement::from_bytes(&bytes[..32]).is_none()
+            && EvaluatedElement::from_bytes(&bytes).is_none()
+            && BlindedElement::from_bytes(&m2.to_bytes()).is_none(),
+    );
+}
+
+fn time<R>(name: &str, mut f: impl FnMut() -> R) {
+    const N: u32 = 200;
+    let start = Instant::now();
+    for _ in 0..N {
+        std::hint::black_box(f());
+    }
+    println!("     {name}: {:.1} us", start.elapsed().as_nanos() as f64 / N as f64 / 1000.0);
+}
+
+fn timings() {
+    let key = dh::derive_key(&rng::bytes(), b"alice").unwrap();
+    let (st, m1) = dh::blind(b"hunter2").unwrap();
+    let m2 = dh::blind_evaluate(&key, &m1).unwrap();
+    let p = Point::decode(&m1.0).unwrap();
+    time("ristretto scalar multiplication", || p.mul(&key.k));
+    time("ristretto decode", || Point::decode(&m1.0));
+    time("ristretto encode", || p.encode());
+    time("scalar invert", || key.k.invert());
+    time("dh oprf derive_key", || dh::derive_key(&[7; 64], b"alice"));
+    time("dh oprf blind", || dh::blind(b"hunter2"));
+    time("dh oprf blind_evaluate", || dh::blind_evaluate(&key, &m1));
+    time("dh oprf finalize", || dh::finalize(b"hunter2", &st, &m2));
+}
+
+pub fn run(check: &mut dyn FnMut(&str, bool)) {
+    group(check);
+    scalars(check);
+    oprf(check);
+    timings();
+}

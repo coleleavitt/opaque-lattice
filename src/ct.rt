@@ -14,8 +14,12 @@
 //! resolution of 1 ns, as Rattle has no vDSO call and no `rdtsc`. Short targets run many
 //! times in each sample.
 
+use crate::{aesop, aesop_cot, aesop_ot, gf128};
 use crate::{aes, argon2, fp25519, gc, ggm, hkdf, hmac, legendre_oprf as lo, mldsa, mlkem, ot, rng, softspoken};
 use mlkem::{CT_LEN, DK_LEN};
+use crate::dh_oprf;
+use crate::ristretto::Point;
+use crate::scalar25519::Scalar;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -496,6 +500,150 @@ fn legendre(h: &mut Harness) {
     );
 }
 
+fn ristretto(h: &mut Harness) {
+    let fixed = Scalar::random_nonzero();
+    let point = Point::from_uniform_bytes(&rng::bytes());
+    // Both classes draw a random value, so both do the same work before the timed run.
+    let scalar = |c: usize| {
+        let r = Scalar::random_nonzero();
+        if c == 0 { fixed } else { r }
+    };
+    h.pools("ristretto/scalar mult: fixed vs random scalar", Expect::Constant, 50_000, scalar, |k| point.mul(k));
+    let small = Scalar::one();
+    h.pools("ristretto/scalar mult: scalar 1 vs random", Expect::Constant, 50_000, |c| if c == 0 { small } else { scalar(1) }, |k| point.mul(k));
+    h.pools("ristretto/scalar invert: fixed vs random", Expect::Constant, 100_000, scalar, |k| k.invert());
+    let wide: [u8; 64] = rng::bytes();
+    h.pools("ristretto/scalar from_wide: fixed vs random", Expect::Constant, 200_000, |c| fixed_or_random(c, &wide), |b| {
+        for _ in 0..8 {
+            black_box(Scalar::from_wide(black_box(b)));
+        }
+    });
+    let element = |c: usize| {
+        let r = Point::from_uniform_bytes(&rng::bytes());
+        if c == 0 { point } else { r }
+    };
+    h.pools("ristretto/decode: fixed vs random valid element", Expect::Constant, 100_000, |c| element(c).encode(), Point::decode);
+    h.pools("ristretto/encode: fixed vs random element", Expect::Constant, 100_000, element, |p| p.encode());
+    let message = dh_oprf::BlindedElement(point.encode());
+    let evaluated = dh_oprf::EvaluatedElement(point.encode());
+    h.pools("ristretto/dh_oprf::blind_evaluate: fixed vs random key", Expect::Constant, 50_000, scalar, |k| {
+        dh_oprf::blind_evaluate(&dh_oprf::Key { k: *k }, &message)
+    });
+    let input: [u8; 32] = rng::bytes();
+    h.pools("ristretto/dh_oprf::blind: fixed vs random input", Expect::Constant, 50_000, |c| fixed_or_random(c, &input), |x| {
+        dh_oprf::blind_with(x, fixed)
+    });
+    h.pools("ristretto/dh_oprf::finalize: fixed vs random blind", Expect::Constant, 50_000, scalar, |r| {
+        dh_oprf::finalize(&input, &dh_oprf::Blind { r: *r }, &evaluated)
+    });
+}
+
+fn aesop_oprf(h: &mut Harness) {
+    let delta: [u8; 16] = rng::bytes();
+    let as_delta = |b: &[u8; 16]| u128::from_le_bytes(*b);
+    h.pools("aesop/gf128::mul: fixed vs random operand", Expect::Constant, 200_000, |c| (fixed_or_random(c, &delta), rng::bytes::<16>()), |x| {
+        let (mut a, b) = (as_delta(&x.0), as_delta(&x.1));
+        for _ in 0..8 {
+            a = gf128::mul(black_box(a), black_box(b));
+        }
+        a
+    });
+
+    // The base OT's receiver: its choices. The matrix seeds come from fresh
+    // anchors, so both classes have the same distribution of rejections.
+    h.pools(
+        "aesop/ot4::receiver_request: choice 0 vs 3",
+        Expect::Constant,
+        20_000,
+        |c| [3 * c as u8],
+        |c| aesop_ot::receiver_request(&[0; 16], c),
+    );
+    h.measure(
+        "aesop/ot4::receiver_finish: choice 0 vs 3",
+        Expect::Constant,
+        20_000,
+        |c, _| {
+            // Both classes make both states, so both do the same work before the timed run.
+            let mut both: Vec<_> = [0, 3]
+                .iter()
+                .map(|choice| {
+                    let (state, request) = aesop_ot::receiver_request(&[0; 16], &[*choice]);
+                    (state, aesop_ot::sender_reply(&[0; 16], &request, &[[[1; 32]; 4]]).unwrap())
+                })
+                .collect();
+            both.swap_remove(c)
+        },
+        |(state, reply)| aesop_ot::receiver_finish(state, &reply),
+    );
+
+    if h.wants("aesop/cot: fixed vs random delta") {
+        let sid = [1, 2, 3, 4];
+        h.measure(
+            "aesop/cot: fixed vs random delta",
+            Expect::Constant,
+            1_000,
+            |c, _| {
+                let d = as_delta(&fixed_or_random(c, &delta));
+                let (mut trees, sums, check) = aesop_cot::Trees::generate(&sid, 0);
+                let (_, msg) = trees.extend(&sid, &[0; 32], 128);
+                let tables = aesop_cot::base_tables(&sums);
+                let got: Vec<[u8; 32]> = tables.iter().zip(aesop_cot::base_choices(d)).map(|(t, i)| t[i as usize]).collect();
+                (d, got, check, msg)
+            },
+            |(d, got, check, msg)| {
+                let mut trees = aesop_cot::Trees::puncture(&sid, 0, d, &aesop_cot::sums_from_base(&got), &check).unwrap();
+                trees.extend_check(&sid, &[0; 32], d, 128, &msg).unwrap()
+            },
+        );
+    }
+
+    let garbling = ["aesop/server_garble: fixed vs random key", "aesop/client_input: two inputs", "aesop/client_evaluate: two inputs"];
+    if !garbling.iter().any(|n| h.wants(n)) {
+        return;
+    }
+    // A run up to message 7 for each class and slot, on fresh preprocessing.
+    let fixed = aesop::derive_key(&rng::bytes(), b"");
+    let up_to_7 = |key: &aesop::Key| {
+        let (client, m1) = aesop::client_start(None);
+        let (server, m2) = aesop::server_start(key, &m1);
+        let (client, m3) = aesop::client_trees(client, &m2).unwrap();
+        let (server, m4) = aesop::server_trees(server, &m3).unwrap();
+        let (client, m5) = aesop::client_rows(client, &m4).unwrap();
+        let (server, m6) = aesop::server_products(server, &m5).unwrap();
+        let (client, m7) = aesop::client_open(client, &m6).unwrap();
+        (server, client, m7)
+    };
+    h.measure(
+        "aesop/server_garble: fixed vs random key",
+        Expect::Constant,
+        200,
+        |c, _| {
+            let random = aesop::derive_key(&rng::bytes(), b"");
+            let (server, _, m7) = up_to_7(if c == 0 { &fixed } else { &random });
+            (server, m7)
+        },
+        |(server, m7)| aesop::server_garble(server, &m7),
+    );
+    let inputs = [&b"hunter2"[..], &b"tr0ub4d"[..]];
+    let up_to_8 = || {
+        let (server, client, m7) = up_to_7(&fixed);
+        let (server, m8) = aesop::server_garble(server, &m7).unwrap();
+        (server, aesop::client_check(client, m8).unwrap())
+    };
+    h.measure("aesop/client_input: two inputs", Expect::Constant, 200, |c, _| (up_to_8().1, c), |(client, c)| aesop::client_input(client, inputs[c]));
+    h.measure(
+        "aesop/client_evaluate: two inputs",
+        Expect::Constant,
+        200,
+        |c, _| {
+            let (server, client) = up_to_8();
+            let (client, m9) = aesop::client_input(client, inputs[c]);
+            (client, aesop::server_labels(server, &m9).1)
+        },
+        |(client, m10)| aesop::client_evaluate(client, &m10),
+    );
+}
+
 /// Runs the targets whose name contains `filter`. Returns how many gave a result that they
 /// should not have.
 pub fn run(filter: &str) -> u32 {
@@ -507,6 +655,8 @@ pub fn run(filter: &str) -> u32 {
     oblivious_transfer(&mut h);
     signatures(&mut h);
     legendre(&mut h);
+    ristretto(&mut h);
+    aesop_oprf(&mut h);
     println!("unexpected: {}", h.unexpected);
     h.unexpected
 }

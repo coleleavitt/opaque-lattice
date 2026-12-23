@@ -118,4 +118,23 @@ pub mod tag {
     pub const LEG_KE1: u8 = 22;
     pub const LEG_KE2: u8 = 23;
     pub const LEG_REGISTRATION: u8 = 24;
+    pub const DH_BLINDED: u8 = 50;
+    pub const DH_EVALUATED: u8 = 51;
+    pub const AESOP_MSG1: u8 = 30;
+    pub const AESOP_MSG2: u8 = 31;
+    pub const AESOP_MSG3: u8 = 32;
+    pub const AESOP_MSG4: u8 = 33;
+    pub const AESOP_MSG5: u8 = 34;
+    pub const AESOP_MSG6: u8 = 35;
+    pub const AESOP_MSG7: u8 = 36;
+    pub const AESOP_MSG8: u8 = 37;
+    pub const AESOP_MSG9: u8 = 38;
+    pub const AESOP_MSG10: u8 = 39;
+    pub const AESOP_MSG11: u8 = 40;
+    pub const AESOP_MSG12: u8 = 41;
+    pub const CASCADE_FIRST: u8 = 60;
+    pub const CASCADE_SECOND: u8 = 61;
+    pub const CASCADE_KE1: u8 = 62;
+    pub const CASCADE_KE2: u8 = 63;
+    pub const CASCADE_REGISTRATION: u8 = 64;
 }
