@@ -30,6 +30,7 @@ impl Drop for ClientKeys {
 fn expand(rwd: &[u8; 64], nonce: &[u8; NONCE_LEN], label: &[u8], len: usize) -> Vec<u8> {
     let mut info = nonce.to_vec();
     info.extend_from_slice(label);
+    assert!(len <= hkdf::MAX_LEN, "HKDF output too long");
     hkdf::expand(rwd, &info, len)
 }
 
@@ -86,6 +87,7 @@ pub fn recover(rwd: &[u8; 64], server_pk: &[u8], env: &Envelope, server_id: Opti
 pub fn mask(masking_key: &[u8; 64], nonce: &[u8; NONCE_LEN], data: &[u8]) -> Vec<u8> {
     let mut info = nonce.to_vec();
     info.extend_from_slice(b"CredentialResponsePad");
+    assert!(data.len() <= hkdf::MAX_LEN, "HKDF output too long");
     let pad = hkdf::expand(masking_key, &info, data.len());
     data.iter().zip(pad.iter()).map(|(d, p)| d ^ p).collect()
 }

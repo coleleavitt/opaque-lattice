@@ -1,4 +1,12 @@
-//! SHA-512 (FIPS 180-4).
+//! SHA-512 (FIPS 180-4), proved equal to the standard's definition in
+//! `specs/Sha512.antt`. A clause sees a `Sha512` as `specs.Running`, and
+//! `specs.state_after m` is the one that has taken in the message `m`, however
+//! it was split. The contracts have no limit on the length: the standard has none
+//! of 2^128 bits or more, and here the length of one is taken modulo 2^128.
+
+#![dialect(Rattle)]
+
+use std::marker::Model;
 
 use crate::zeroize::wipe;
 
@@ -33,7 +41,10 @@ const IV: [u64; 8] = [
 pub const BLOCK_LEN: usize = 128;
 pub const HASH_LEN: usize = 64;
 
-fn compress(h: &mut [u64; 8], block: &[u8; 128]) {
+#[total]
+fn compress(h: &mut [u64; 8], block: &[u8; 128])
+    ensures { h.new ≡ specs.compress h.old block.now }
+{
     let mut w = [0u64; 80];
     for i in 0..16 {
         let mut word = 0u64;
@@ -71,22 +82,37 @@ pub struct Sha512 {
     buf: [u8; 128],
     pos: usize,
     total: u128,
+    ghost within: { pos < 128 },
+}
+
+impl Model for Sha512 {
+    ghost Value = { specs.Running };
+    ghost Sha512 = { λ h buf pos total. specs.running h (take pos buf) total };
 }
 
 impl Sha512 {
-    pub fn new() -> Sha512 {
+    #[total]
+    pub fn new() -> Sha512
+        ensures { result ≡ specs.state_after [] }
+    {
         Sha512 { h: IV, buf: [0u8; 128], pos: 0, total: 0 }
     }
 
     /// Starts a new message.
-    pub fn reset(&mut self) {
+    #[total]
+    pub fn reset(&mut self)
+        ensures { self.new ≡ specs.state_after [] }
+    {
         self.h = IV;
         self.pos = 0;
         self.total = 0;
     }
 
-    pub fn update(&mut self, data: &[u8]) {
-        self.total += data.len() as u128;
+    #[total]
+    pub fn update(&mut self, data: &[u8])
+        ensures { (m : List ℕ) → self.old ≡ specs.state_after m → self.new ≡ specs.state_after (m ++ data.now) }
+    {
+        self.total = self.total.wrapping_add(data.len() as u128);
         for &b in data {
             self.buf[self.pos] = b;
             self.pos += 1;
@@ -97,7 +123,10 @@ impl Sha512 {
         }
     }
 
-    pub fn finalize(mut self) -> [u8; 64] {
+    #[total]
+    pub fn finalize(mut self) -> [u8; 64]
+        ensures { (m : List ℕ) → self ≡ specs.state_after m → result ≡ specs.sha512 m }
+    {
         let mut out = [0u8; 64];
         self.finish(&mut out);
         out
@@ -105,27 +134,33 @@ impl Sha512 {
 
     /// Like `finalize`, without a move that leaves a copy of the state. `reset` has to
     /// come before the next message.
-    pub fn finish(&mut self, out: &mut [u8; 64]) {
-        let bits = (self.total * 8).to_be_bytes();
+    #[total]
+    pub fn finish(&mut self, out: &mut [u8; 64])
+        ensures { (m : List ℕ) → self.old ≡ specs.state_after m → out.new ≡ specs.sha512 m }
+    {
+        let bits = self.total.wrapping_mul(8).to_be_bytes();
+        let zeros = (239 - self.pos) % 128;
         self.update(&[0x80]);
-        while self.pos != 112 {
-            self.update(&[0]);
-        }
+        self.update(&[0u8; 128][..zeros]);
         self.update(&bits);
         for i in 0..64 {
-            out[i] = (self.h[i / 8] >> (56 - 8 * (i % 8))) as u8;
+            out[i] = (self.h[i / 8] >> (56 - 8 * (i % 8)) & 0xff) as u8;
         }
     }
 }
 
 impl Drop for Sha512 {
+    #[total]
     fn drop(&mut self) {
         wipe(&mut self.h);
         wipe(&mut self.buf);
     }
 }
 
-pub fn sha512(data: &[u8]) -> [u8; 64] {
+#[total]
+pub fn sha512(data: &[u8]) -> [u8; 64]
+    ensures { result ≡ specs.sha512 data.now }
+{
     let mut s = Sha512::new();
     s.update(data);
     let mut out = [0u8; 64];

@@ -1,0 +1,25 @@
+-- The specs of HMAC and HKDF are the right ones: they give RFC 4231's answers (test cases 1 and 6), and the output for
+-- the inputs of RFC 5869's first test case under SHA-512, which other implementations agree on. By computation.
+
+from Rattle.opaque_lattice.specs.Hmac use block_key, hkdf_expand, hkdf_extract, hmac
+from Rattle.opaque_lattice.specs.Sha512 use compress, initial_hash, round_constants, sha512
+from RattleGenerated.Prelude use List, [], refl, ℕ, ◌≡◌, ◌∷◌
+from native.List use replicate
+
+pub hmac-short_key : hmac [ 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11 ] [ 72, 105, 32, 84, 104, 101, 114, 101 ] ≡ [ 135, 170, 124, 222, 165, 239, 97, 157, 79, 240, 180, 36, 26, 29, 108, 176, 35, 121, 244, 226, 206, 78, 194, 120, 122, 208, 179, 5, 69, 225, 124, 222, 218, 168, 51, 183, 214, 184, 167, 2, 3, 139, 39, 78, 174, 163, 244, 228, 190, 157, 145, 78, 235, 97, 241, 112, 46, 105, 108, 32, 58, 18, 104, 84 ]
+unfolding block_key compress hmac initial_hash replicate round_constants sha512
+hmac-short_key = refl
+
+pub hmac-long_key : hmac (replicate 131 170) [ 84, 101, 115, 116, 32, 85, 115, 105, 110, 103, 32, 76, 97, 114, 103, 101, 114, 32, 84, 104, 97, 110, 32, 66, 108, 111, 99, 107, 45, 83, 105, 122, 101, 32, 75, 101, 121, 32, 45, 32, 72, 97, 115, 104, 32, 75, 101, 121, 32, 70, 105, 114, 115, 116 ] ≡ [ 128, 178, 66, 99, 199, 193, 163, 235, 183, 20, 147, 193, 221, 123, 232, 180, 155, 70, 209, 244, 27, 74, 238, 193, 18, 27, 1, 55, 131, 248, 243, 82, 107, 86, 208, 55, 224, 95, 37, 152, 189, 15, 210, 33, 93, 106, 30, 82, 149, 230, 79, 115, 246, 63, 10, 236, 139, 145, 90, 152, 93, 120, 101, 152 ]
+unfolding block_key compress hmac initial_hash replicate round_constants sha512
+hmac-long_key = refl
+
+pub hkdf-example : hkdf_expand (hkdf_extract [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 ] (replicate 22 11)) [ 240, 241, 242, 243, 244, 245, 246, 247, 248, 249 ] 82
+    ≡ [ 131, 35, 144, 8, 108, 218, 113, 251, 71, 98, 91, 181, 206, 177, 104, 228, 200, 226, 106, 26, 22, 237, 52, 217, 252, 127, 233, 44, 20, 129, 87, 147, 56, 218, 54, 44, 184, 217, 249, 37, 215, 203, 204, 224, 223, 247, 9, 135, 105, 207, 21, 149, 152, 103, 213, 113, 193, 113, 84, 80, 203, 83, 1, 55, 190, 63, 182, 47, 60, 243, 43, 132, 254, 186, 143, 30, 177, 181, 99, 226, 13, 151 ]
+unfolding block_key compress hmac initial_hash replicate round_constants sha512
+hkdf-example = refl
+
+-- RFC 5869 has 64 zeros where there is no salt.
+pub no_salt : (ikm : List ℕ) → hkdf_extract [] ikm ≡ hkdf_extract (replicate 64 0) ikm
+unfolding block_key hmac replicate
+no_salt ikm = refl

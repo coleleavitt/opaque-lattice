@@ -114,7 +114,9 @@ pub fn derive_key_for(cipher: Cipher, oprf_seed: &[u8; 64], credential_id: &[u8]
         Cipher::AsconPrfShort => b"opaque-lattice/aesop/ascon-prf-short-key/v1",
     };
     let prk = hkdf::extract(salt, oprf_seed);
-    Key { cipher, bytes: hkdf::expand(&prk, credential_id, cipher.key_len() + BLIND_LEN) }
+    let len = cipher.key_len() + BLIND_LEN;
+    assert!(len <= hkdf::MAX_LEN, "HKDF output too long");
+    Key { cipher, bytes: hkdf::expand(&prk, credential_id, len) }
 }
 
 /// `derive_key_for` the paper's cipher.

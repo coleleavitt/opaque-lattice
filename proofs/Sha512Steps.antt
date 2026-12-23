@@ -1,0 +1,357 @@
+-- SHA-512's spec, taken a step at a time as the code goes: lists and numbers alone, with no code.
+
+from Prim.Native.Nat use min, suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, is_nil, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian, rotate_right
+from Rattle.opaque_lattice.crate.proofs.BigEndian use length-big_endian, next_power
+from Rattle.opaque_lattice.crate.proofs.PoolCorrect use div-of-mod
+from Rattle.opaque_lattice.specs.Sha512 use
+    Running, absorb, add_words, big_sigma0, big_sigma1, ch, compress, digest, extend, feed, initial_hash, maj,
+    next_word, padding, round, round_constants, rounds, running, sha512, small_sigma0, small_sigma1, state_after, words
+from Rattle.opaque_lattice.specs.Hmac use block_key, short_key, xor_each
+from RattleGenerated.Prelude use
+    List, Some, [], bit_and, bit_or, bit_xor, cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_xor_assoc, mul-two-pow-bit_or, two-pow-pos
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use
+    drop-append_of_le, drop-drop, drop-set_of_lt, get_elem?, get_elem?-eq-get_or, get_or, get_or-take, set, length-append, length-drop,
+    drop_of_length-le, length-take_of_le, take-append_of_le, take_of_length-le, replicate, length-take, take-append, take-replicate, take-take
+from native.Nat use min-eq_left, dvd-mul_left, mod-mod_of_dvd, mul_assoc, mul_comm, pow-add, pow-le-pow_right
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- words
+
+pub of_big_endian-snoc : (xs : List ℕ) (b : ℕ) → of_big_endian (xs ++ [ b ]) ≡ of_big_endian xs * 256 + b
+of_big_endian-snoc [] b = omega
+of_big_endian-snoc (x ∷ xs) b =
+    let size : 256 ^ length (xs ++ [ b ]) ≡ 256 ^ length xs * 256 =
+        ap (λ n. 256 ^ n) (length-append xs [ b ]) ∙ pow-add 256 (length xs) 1 in
+    let rest = of_big_endian-snoc xs b in
+    let P : ℕ = 256 ^ length xs in
+    let moved : x * (P * 256) ≡ x * P * 256 = sym (mul_assoc x P 256) in
+    ap (λ n. x * n + of_big_endian (xs ++ [ b ])) size ∙ ap (λ n. x * (P * 256) + n) rest
+    ∙ omega only (moved)
+
+-- One more byte of a word.
+pub shift_in : (j word b : ℕ) → j < 8 → word < 2 ^ (8 * j) → b < 256
+    → (bit_or (word * 2 ^ 8 % 2 ^ 64) b ≡ word * 256 + b) × (word * 256 + b < 2 ^ (8 * (j + 1)))
+shift_in j word b j_small small b_small =
+    let limit : 2 ^ (8 * j) ≤ 2 ^ 56 = pow-le-pow_right omega {i = 8 * j} {j = 56} omega in
+    let whole : word * 2 ^ 8 % 2 ^ 64 ≡ word * 2 ^ 8 = omega (limit) in
+    let size : 2 ^ (8 * (j + 1)) ≡ 2 ^ (8 * j) * 256 = ap (λ n. 2 ^ n) omega ∙ next_power j in
+    ( ap (λ n. bit_or n b) whole ∙ mul-two-pow-bit_or 8 word b b_small
+    , omega only (size, small, b_small)
+    )
+
+-- ---- the schedule
+
+pub at_drop : (n : ℕ) (xs : List ℕ) (k : ℕ) → get_elem? (drop n xs) k ≡ get_elem? xs (n + k)
+at_drop zero xs k = ap (get_elem? xs) omega
+at_drop (suc n) [] k = refl
+at_drop (suc n) (x ∷ xs) k =
+    at_drop n xs k ∙ ap (get_elem? (x ∷ xs)) {x = suc (n + k)} {y = suc n + k} omega
+
+pub at_take : (w : List ℕ) (i k : ℕ) {v : ℕ} → k < i → get_elem? w k ≡ Some v → get_or (take i w) k 0 ≡ v
+at_take w i k k_small is =
+    get_or-take i w k 0 k_small ∙ grind_qf only (get_elem?-eq-get_or w 0 (at_bound w k is), is)
+
+pub next_word-is : (w : List ℕ) (i : ℕ) {x2 x7 x15 x16 : ℕ} → 16 ≤ i → i ≤ length w
+    → get_elem? w (i - 2) ≡ Some x2 → get_elem? w (i - 7) ≡ Some x7
+    → get_elem? w (i - 15) ≡ Some x15 → get_elem? w (i - 16) ≡ Some x16
+    → next_word (take i w) ≡ (small_sigma1 x2 + x7 + small_sigma0 x15 + x16) % 2 ^ 64
+next_word-is w i {x2} {x7} {x15} {x16} low high is2 is7 is15 is16 =
+    let long = length-take_of_le i w high in
+    let e2 = at_take w i (i - 2) omega is2 in
+    let e7 = at_take w i (i - 7) omega is7 in
+    let e15 = at_take w i (i - 15) omega is15 in
+    let e16 = at_take w i (i - 16) omega is16 in
+    ap (λ t. (small_sigma1 (get_or (take i w) (t - 2) 0) + get_or (take i w) (t - 7) 0
+        + small_sigma0 (get_or (take i w) (t - 15) 0) + get_or (take i w) (t - 16) 0) % 2 ^ 64) long
+    ∙ ap (λ x. (small_sigma1 x + get_or (take i w) (i - 7) 0
+        + small_sigma0 (get_or (take i w) (i - 15) 0) + get_or (take i w) (i - 16) 0) % 2 ^ 64) e2
+    ∙ ap (λ x. (small_sigma1 x2 + x + small_sigma0 (get_or (take i w) (i - 15) 0) + get_or (take i w) (i - 16) 0) % 2 ^ 64) e7
+    ∙ ap (λ x. (small_sigma1 x2 + x7 + small_sigma0 x + get_or (take i w) (i - 16) 0) % 2 ^ 64) e15
+    ∙ ap (λ x. (small_sigma1 x2 + x7 + small_sigma0 x15 + x) % 2 ^ 64) e16
+
+-- ---- the rounds
+
+pub eight : (v : List ℕ) {a b c d e f g h : ℕ} → length v ≡ 8
+    → get_elem? v 0 ≡ Some a → get_elem? v 1 ≡ Some b → get_elem? v 2 ≡ Some c → get_elem? v 3 ≡ Some d
+    → get_elem? v 4 ≡ Some e → get_elem? v 5 ≡ Some f → get_elem? v 6 ≡ Some g → get_elem? v 7 ≡ Some h
+    → v ≡ [ a, b, c, d, e, f, g, h ]
+eight v {a} {b} {c} {d} {e} {f} {g} {h} long i0 i1 i2 i3 i4 i5 i6 i7 =
+    let end : drop 8 v ≡ [] = is_nil (drop 8 v) (omega only (length-drop 8 v, long)) in
+    drop_next v 0 i0 ∙ ap (λ r. a ∷ r) (drop_next v 1 i1 ∙ ap (λ r. b ∷ r) (drop_next v 2 i2
+    ∙ ap (λ r. c ∷ r) (drop_next v 3 i3 ∙ ap (λ r. d ∷ r) (drop_next v 4 i4 ∙ ap (λ r. e ∷ r) (drop_next v 5 i5
+    ∙ ap (λ r. f ∷ r) (drop_next v 6 i6 ∙ ap (λ r. g ∷ r) (drop_next v 7 i7 ∙ ap (λ r. h ∷ r) end)))))))
+
+pub length-round_constants : length round_constants ≡ 80
+unfolding round_constants
+length-round_constants = refl
+
+-- ---- one turn of each loop in `compress`
+
+pub load_step : (w block : List ℕ) (i word : ℕ) → i < 16 → i < length w
+    → word ≡ of_big_endian (take 8 (drop (8 * i) block))
+    → take i w ++ words (16 - i) (drop (8 * i) block)
+        ≡ take (i + 1) (set w i word) ++ words (16 - (i + 1)) (drop (8 * (i + 1)) block)
+load_step w block i word small below is =
+    let left : List ℕ = words (16 - (i + 1)) (drop (8 * (i + 1)) block) in
+    let count : 16 - i ≡ suc (16 - (i + 1)) = omega in
+    let later : drop 8 (drop (8 * i) block) ≡ drop (8 * (i + 1)) block =
+        drop-drop 8 (8 * i) block ∙ ap (λ n. drop n block) {x = 8 * i + 8} {y = 8 * (i + 1)} omega in
+    ap (λ n. take i w ++ words n (drop (8 * i) block)) count
+    ∙ ap (λ x. take i w ++ (x ∷ words (16 - (i + 1)) (drop 8 (drop (8 * i) block)))) (sym is)
+    ∙ ap (λ r. take i w ++ (word ∷ words (16 - (i + 1)) r)) later
+    ∙ sym (append_assoc (take i w) [ word ] left)
+    ∙ ap (λ front. front ++ left) (sym (written_next w i word below))
+
+pub schedule_step : (w : List ℕ) (i x : ℕ) → i < 80 → i < length w → x ≡ next_word (take i w)
+    → extend (80 - i) (take i w) ≡ extend (80 - (i + 1)) (take (i + 1) (set w i x))
+schedule_step w i x small below is =
+    let count : 80 - i ≡ suc (80 - (i + 1)) = omega in
+    ap (λ n. extend n (take i w)) count
+    ∙ ap (λ y. extend (80 - (i + 1)) (take i w ++ [ y ])) (sym is)
+    ∙ ap (extend (80 - (i + 1))) (sym (written_next w i x below))
+
+pub rounds_step : (v ks ws : List ℕ) (i : ℕ) {k w : ℕ} → get_elem? ks i ≡ Some k → get_elem? ws i ≡ Some w
+    → rounds v (drop i ks) (drop i ws) ≡ rounds (round v k w) (drop (i + 1) ks) (drop (i + 1) ws)
+rounds_step v ks ws i {k} {w} is_k is_w =
+    ap (λ xs. rounds v xs (drop i ws)) (drop_next ks i is_k)
+    ∙ ap (λ ys. rounds v (k ∷ drop (i + 1) ks) ys) (drop_next ws i is_w)
+
+pub add_step : (h v : List ℕ) (i z : ℕ) {x y : ℕ} → get_elem? h i ≡ Some x → get_elem? v i ≡ Some y
+    → z ≡ (x + y) % 2 ^ 64
+    → take i h ++ add_words (drop i h) (drop i v)
+        ≡ take (i + 1) (set h i z) ++ add_words (drop (i + 1) (set h i z)) (drop (i + 1) v)
+add_step h v i z {x} {y} is_x is_y is =
+    let left : List ℕ = add_words (drop (i + 1) h) (drop (i + 1) v) in
+    ap (λ xs. take i h ++ add_words xs (drop i v)) (drop_next h i is_x)
+    ∙ ap (λ ys. take i h ++ add_words (x ∷ drop (i + 1) h) ys) (drop_next v i is_y)
+    ∙ ap (λ s. take i h ++ (s ∷ left)) (sym is)
+    ∙ sym (append_assoc (take i h) [ z ] left)
+    ∙ ap (λ front. front ++ left) (sym (written_next h i z (at_bound h i is_x)))
+    ∙ ap (λ back. take (i + 1) (set h i z) ++ add_words back (drop (i + 1) v)) (sym (drop-set_of_lt (i + 1) h i z omega))
+
+-- ---- the digest
+
+pub big_endian-at : (count k n : ℕ) → k < count → get_elem? (big_endian count n) k ≡ Some (n / 2 ^ (8 * (count - 1 - k)) % 256)
+big_endian-at zero k n small = absurd omega
+big_endian-at (suc count) zero n small = ap (λ e. Some (n / 2 ^ (8 * e) % 256)) {x = count} {y = suc count - 1 - 0} omega
+big_endian-at (suc count) (suc k) n small =
+    big_endian-at count k n omega ∙ ap (λ e. Some (n / 2 ^ (8 * e) % 256)) omega
+
+at_left : (xs ys : List ℕ) (k : ℕ) → k < length xs → get_elem? (xs ++ ys) k ≡ get_elem? xs k
+at_left [] ys k small = absurd omega
+at_left (x ∷ xs) ys zero small = refl
+at_left (x ∷ xs) ys (suc k) small = at_left xs ys k omega
+
+at_right : (xs ys : List ℕ) (k : ℕ) → get_elem? (xs ++ ys) (length xs + k) ≡ get_elem? ys k
+at_right [] ys k = ap (get_elem? ys) omega
+at_right (x ∷ xs) ys k =
+    ap (get_elem? (x ∷ (xs ++ ys))) {x = suc (length xs) + k} {y = suc (length xs + k)} omega ∙ at_right xs ys k
+
+pub digest-at : (hash : List ℕ) (i : ℕ) {w : ℕ} → get_elem? hash (i / 8) ≡ Some w
+    → get_elem? (digest hash) i ≡ Some (w / 2 ^ (56 - 8 * (i % 8)) % 256)
+digest-at [] i is = absurd (grind only is)
+digest-at (x ∷ hash) i {w} is =
+    let cases : (i < 8) ⊎ (8 ≤ i) = omega in
+    elim cases [
+      | inl lt ↦
+          let first : i / 8 ≡ 0 = omega in
+          let same : x ≡ w = grind_qf only (is, ap (get_elem? (x ∷ hash)) first) in
+          at_left (big_endian 8 x) (digest hash) i omega ∙ big_endian-at 8 i x lt
+          ∙ ap (λ e. Some (x / 2 ^ e % 256)) omega ∙ ap (λ y. Some (y / 2 ^ (56 - 8 * (i % 8)) % 256)) same
+      | inr ge ↦
+          let j : ℕ = i - 8 in
+          let whole : i ≡ 8 + j = omega in
+          let next : i / 8 ≡ suc (j / 8) = omega in
+          let found : get_elem? hash (j / 8) ≡ Some w = ap (get_elem? (x ∷ hash)) (sym next) ∙ is in
+          ap (get_elem? (digest (x ∷ hash))) whole ∙ at_right (big_endian 8 x) (digest hash) j
+          ∙ digest-at hash j found ∙ ap (λ e. Some (w / 2 ^ (56 - 8 * e) % 256)) omega
+    ]
+
+pub length-digest : (hash : List ℕ) → length (digest hash) ≡ 8 * length hash
+length-digest [] = refl
+length-digest (x ∷ hash) = length-append (big_endian 8 x) (digest hash) ∙ (let rest = length-digest hash in omega)
+
+-- Only the low bytes of a number are written.
+pub big_endian-low : (count n m : ℕ) → n % 2 ^ (8 * count) ≡ m % 2 ^ (8 * count) → big_endian count n ≡ big_endian count m
+big_endian-low zero n m same = refl
+big_endian-low (suc count) n m same =
+    let K : ℕ = 2 ^ (8 * count) in
+    let size : 2 ^ (8 * suc count) ≡ 256 * K = next_power count ∙ mul_comm K 256 in
+    let all : n % (256 * K) ≡ m % (256 * K) =
+        ap (λ M. n % M) (sym size) ∙ same ∙ ap (λ M. m % M) size in
+    let K_pos : 0 < K = two-pow-pos (8 * count) in
+    let byte : n / K % 256 ≡ m / K % 256 =
+        sym (div-of-mod 256 K n omega K_pos) ∙ ap (λ x. x / K) all ∙ div-of-mod 256 K m omega K_pos in
+    let rest : n % K ≡ m % K =
+        sym (mod-mod_of_dvd K n (dvd-mul_left K 256)) ∙ ap (λ x. x % K) all ∙ mod-mod_of_dvd K m (dvd-mul_left K 256) in
+    grind_qf only (byte, big_endian-low count n m rest)
+
+-- ---- whole blocks and what follows them
+
+-- Blocks that are there do not change when more follows.
+absorb-prefix : (count : ℕ) (hash m more : List ℕ) → 128 * count ≤ length m → absorb count hash (m ++ more) ≡ absorb count hash m
+absorb-prefix zero hash m more long = refl
+absorb-prefix (suc count) hash m more long =
+    let front = take-append_of_le 128 m more omega in
+    let back = drop-append_of_le 128 m more omega in
+    ap (λ b. absorb count (compress hash b) (drop 128 (m ++ more))) front
+    ∙ ap (absorb count (compress hash (take 128 m))) back
+    ∙ absorb-prefix count (compress hash (take 128 m)) (drop 128 m) more (omega only (length-drop 128 m, long))
+
+absorb-last : (count : ℕ) (hash m : List ℕ)
+    → absorb (suc count) hash m ≡ compress (absorb count hash m) (take 128 (drop (count * 128) m))
+absorb-last zero hash m = refl
+absorb-last (suc count) hash m =
+    absorb-last count (compress hash (take 128 m)) (drop 128 m)
+    ∙ ap (λ b. compress (absorb (suc count) hash m) (take 128 b)) (drop-drop (count * 128) 128 m ∙ ap (λ n. drop n m) omega)
+
+pub feed-more : (hash pending : List ℕ) (total byte : ℕ) (bytes : List ℕ) → length pending < 127
+    → feed hash pending total (byte ∷ bytes) ≡ feed hash (pending ++ [ byte ]) total bytes
+feed-more hash pending total byte bytes small =
+    ap (λ c. cond c (feed hash (pending ++ [ byte ]) total bytes) (feed (compress hash (pending ++ [ byte ])) [] total bytes))
+        {x = ltb (length pending) 127} {y = true} (grind_qf only (ltb-eq-true_iff (length pending) 127, small))
+
+pub feed-full : (hash pending : List ℕ) (total byte : ℕ) (bytes : List ℕ) → 127 ≤ length pending
+    → feed hash pending total (byte ∷ bytes) ≡ feed (compress hash (pending ++ [ byte ])) [] total bytes
+feed-full hash pending total byte bytes large =
+    ap (λ c. cond c (feed hash (pending ++ [ byte ]) total bytes) (feed (compress hash (pending ++ [ byte ])) [] total bytes))
+        {x = ltb (length pending) 127} {y = false} (grind_qf only (ltb-eq-false_iff (length pending) 127, large))
+
+-- The hash of the whole blocks of a message, and the bytes after them.
+abbrev pub hash_of : List ℕ → List ℕ
+hash_of m = absorb (length m / 128) initial_hash m
+
+abbrev pub rest_of : List ℕ → List ℕ
+rest_of m = drop (length m / 128 * 128) m
+
+pub length-rest_of : (m : List ℕ) → length (rest_of m) ≡ length m % 128
+length-rest_of m = length-drop (length m / 128 * 128) m ∙ omega
+
+-- One more byte.
+byte_more : (m : List ℕ) (b : ℕ) → length m % 128 < 127
+    → (hash_of (m ++ [ b ]) ≡ hash_of m) × (rest_of (m ++ [ b ]) ≡ rest_of m ++ [ b ])
+byte_more m b small =
+    let c : ℕ = length m / 128 in
+    let count : length (m ++ [ b ]) / 128 ≡ c = omega (length-append m [ b ]) in
+    ( ap (λ n. absorb n initial_hash (m ++ [ b ])) count ∙ absorb-prefix c initial_hash m [ b ] omega
+    , ap (λ n. drop (n * 128) (m ++ [ b ])) count ∙ drop-append_of_le (c * 128) m [ b ] omega
+    )
+
+byte_full : (m : List ℕ) (b : ℕ) → 127 ≤ length m % 128
+    → (hash_of (m ++ [ b ]) ≡ compress (hash_of m) (rest_of m ++ [ b ])) × (rest_of (m ++ [ b ]) ≡ [])
+byte_full m b large =
+    let c : ℕ = length m / 128 in
+    let long = length-append m [ b ] in
+    let count : length (m ++ [ b ]) / 128 ≡ suc c = omega (long) in
+    let block : take 128 (drop (c * 128) (m ++ [ b ])) ≡ rest_of m ++ [ b ] =
+        ap (take 128) (drop-append_of_le (c * 128) m [ b ] omega)
+        ∙ take_of_length-le (rest_of m ++ [ b ]) omega_length in
+    ( ap (λ n. absorb n initial_hash (m ++ [ b ])) count
+        ∙ absorb-last c initial_hash (m ++ [ b ])
+        ∙ ap (compress (absorb c initial_hash (m ++ [ b ]))) block
+        ∙ ap (λ h. compress h (rest_of m ++ [ b ])) (absorb-prefix c initial_hash m [ b ] omega)
+    , drop_of_length-le (m ++ [ b ]) (omega (long))
+    )
+  where
+    omega_length : length (rest_of m ++ [ b ]) ≤ 128
+    omega_length = omega (length-append (rest_of m) [ b ], length-rest_of m)
+
+-- Taking in `new` after `m` is taking in `m ++ new`.
+pub feed-after : (new m : List ℕ) (total : ℕ)
+    → feed (hash_of m) (rest_of m) total new ≡ running (hash_of (m ++ new)) (rest_of (m ++ new)) total
+feed-after [] m total = ap (λ n. running (hash_of n) (rest_of n) total) (sym (append-nil m))
+feed-after (b ∷ new) m total =
+    let cases : (length m % 128 < 127) ⊎ (127 ≤ length m % 128) = omega in
+    let next = feed-after new (m ++ [ b ]) total ∙ ap (λ n. running (hash_of n) (rest_of n) total) (append_assoc m [ b ] new) in
+    elim cases [
+      | inl small ↦
+          let step = byte_more m b small in
+          feed-more (hash_of m) (rest_of m) total b new (omega (length-rest_of m))
+          ∙ ap (λ h. feed h (rest_of m ++ [ b ]) total new) (sym (step.0))
+          ∙ ap (λ p. feed (hash_of (m ++ [ b ])) p total new) (sym (step.1)) ∙ next
+      | inr large ↦
+          let step = byte_full m b large in
+          feed-full (hash_of m) (rest_of m) total b new (omega (length-rest_of m))
+          ∙ ap (λ h. feed h [] total new) (sym (step.0))
+          ∙ ap (λ p. feed (hash_of (m ++ [ b ])) p total new) (sym (step.1)) ∙ next
+    ]
+
+abbrev pub hash_in : Running → List ℕ
+hash_in (running hash _ _) = hash
+
+abbrev pub pending_in : Running → List ℕ
+pending_in (running _ pending _) = pending
+
+abbrev pub total_in : Running → ℕ
+total_in (running _ _ total) = total
+
+-- The three parts that `finish` takes in are the padding.
+pub padding-is : (n total pos : ℕ) (zeros bits m : List ℕ) → n ≡ length m → pos ≡ n % 128 → total ≡ n % 2 ^ 128
+    → zeros ≡ replicate ((239 - pos) % 128) 0 → bits ≡ big_endian 16 (total * 8 % 2 ^ 128)
+    → ((m ++ [ 128 ]) ++ zeros) ++ bits ≡ m ++ padding n
+padding-is n total pos zeros bits m n_is pos_is total_is zeros_is bits_is =
+    let low : total * 8 % 2 ^ 128 % 2 ^ 128 ≡ 8 * n % 2 ^ 128 = omega only (total_is) in
+    let written : bits ≡ big_endian 16 (8 * n) = bits_is ∙ big_endian-low 16 (total * 8 % 2 ^ 128) (8 * n) low in
+    let filled : zeros ≡ replicate ((239 - n % 128) % 128) 0 =
+        zeros_is ∙ ap (λ p. replicate ((239 - p) % 128) 0) pos_is in
+    append_assoc (m ++ [ 128 ]) zeros bits ∙ append_assoc m [ 128 ] (zeros ++ bits)
+    ∙ ap (λ z. m ++ (128 ∷ z ++ bits)) filled
+    ∙ ap (λ b. m ++ (128 ∷ replicate ((239 - n % 128) % 128) 0 ++ b)) written
+
+pub zeros_taken : (n : ℕ) → n ≤ 128 → take {A = ℕ} n (replicate 128 0) ≡ replicate n 0
+zeros_taken n small = take-replicate n 128 0 ∙ ap (λ k. replicate k 0) (min-eq_left small)
+
+-- ---- HMAC
+
+pub xor_twice : (xs : List ℕ) → xor_each 106 (xor_each 0x36 xs) ≡ xor_each 0x5c xs
+xor_twice [] = refl
+xor_twice (x ∷ xs) =
+    ap (λ y. y ∷ xor_each 106 (xor_each 0x36 xs)) (bit_xor_assoc x 0x36 106)
+    ∙ ap (λ r. bit_xor x 0x5c ∷ r) (xor_twice xs)
+
+pub block_key-short : (key : List ℕ) → length key ≤ 128 → block_key key ≡ key ++ replicate (128 - length key) 0
+unfolding block_key
+block_key-short key small =
+    let is : short_key key ≡ key =
+        ap (λ c. cond c (sha512 key) key) {x = ltb 128 (length key)} {y = false}
+            (grind_qf only (ltb-eq-false_iff 128 (length key), small)) in
+    ap (λ k. k ++ replicate (128 - length k) 0) is
+
+pub block_key-long : (key hashed : List ℕ) → 128 < length key → hashed ≡ sha512 key → length hashed ≡ 64
+    → block_key key ≡ hashed ++ replicate 64 0
+unfolding block_key
+block_key-long key hashed large is long =
+    let short_is : short_key key ≡ hashed =
+        ap (λ c. cond c (sha512 key) key) {x = ltb 128 (length key)} {y = true}
+            (grind_qf only (ltb-eq-true_iff 128 (length key), large)) ∙ sym is in
+    ap (λ k. k ++ replicate (128 - length k) 0) short_is ∙ ap (λ n. hashed ++ replicate (128 - n) 0) long
+
+-- ---- HKDF
+
+-- Output that is still too short is all of the blocks so far.
+pub unfinished : (xs out : List ℕ) (len n : ℕ) → length xs ≡ n → out ≡ take len xs → length out < len
+    → (n < len) × (out ≡ xs)
+unfinished xs out len n long is short =
+    let size : length out ≡ min len (length xs) = ap length is ∙ length-take len xs in
+    let less : n < len = omega (size, long) in
+    (less, is ∙ take_of_length-le xs {i = len} (omega only (long, less)))
+
+pub finished : (xs out : List ℕ) (len n : ℕ) → length xs ≡ n → out ≡ take len xs → len ≤ length out → len ≤ n
+finished xs out len n long is enough =
+    let size : length out ≡ min len (length xs) = ap length is ∙ length-take len xs in
+    omega (size, long)
+
+pub next_block : (xs new : List ℕ) (len n : ℕ) → length xs ≡ n → n < len → length new ≡ 64
+    → xs ++ take (min (len - n) 64) new ≡ take len (xs ++ new)
+next_block xs new len n long less size =
+    ap (λ t. xs ++ t) (sym (take-take (len - n) 64 new)
+        ∙ ap (take (len - n)) (take_of_length-le new {i = 64} (omega only (size))))
+    ∙ ap (λ k. xs ++ take (len - k) new) (sym long)
+    ∙ ap (λ front. front ++ take (len - length xs) new) (sym (take_of_length-le xs {i = len} (omega only (long, less))))
+    ∙ sym (take-append len xs new)

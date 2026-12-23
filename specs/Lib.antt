@@ -1,11 +1,15 @@
 from RattleGenerated.Prelude use List, Some, ℕ, ◌≡◌
 from native.List use get_elem?
 
+pub mod Hmac
 pub mod Pool
 pub mod PoolRequest
+pub mod Sha512
 pub mod Wire
+pub from Hmac use *
 pub from Pool use *
 pub from PoolRequest use *
+pub from Sha512 use *
 pub from Wire use *
 
 -- Each item of the list satisfies `Holds`.

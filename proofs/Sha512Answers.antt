@@ -1,0 +1,414 @@
+-- The goals of `sha512`, `hmac` and `hkdf`. `Sha512Steps` has the reasoning; here each step meets the code.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Sha512Answers ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min, suc
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.opaque_lattice.crate.needs use
+    hkdf-expand-index-requires-goal, hkdf-expand-loop-out-init-goal, hkdf-expand-loop-out-preserved-goal,
+    hkdf-expand-loop-out-smaller-goal, hkdf-expand-overflow_add-counter-goal,
+    hkdf-expand-overflow_sub-take-goal, hkdf-expand-returns-goal, hmac-impl-HmacSha512-finish-returns-goal,
+    hmac-impl-HmacSha512-start-returns-goal, sha512-compress-loop-i-2-init-goal,
+    sha512-compress-loop-i-2-preserved-goal, sha512-compress-loop-i-3-init-goal,
+    sha512-compress-loop-i-3-preserved-goal, sha512-compress-loop-i-4-preserved-goal,
+    sha512-compress-loop-i-preserved-goal, sha512-compress-loop-j-preserved-goal, sha512-compress-returns-goal,
+    sha512-impl-Sha512-finish-loop-i-preserved-goal, sha512-impl-Sha512-finish-returns-goal,
+    sha512-impl-Sha512-new-returns-goal, sha512-impl-Sha512-reset-returns-goal,
+    sha512-impl-Sha512-update-loop-b-preserved-goal, sha512-impl-Sha512-update-returns-goal
+from Rattle.opaque_lattice.crate.proofs.Sha512Steps use
+    add_step, at_drop, block_key-long, block_key-short, digest-at, eight, feed-after, feed-full, feed-more,
+    finished, hash_in, hash_of, length-digest, length-rest_of, length-round_constants, load_step, next_block,
+    next_word-is, of_big_endian-snoc, padding-is, pending_in, rest_of, rounds_step, schedule_step, shift_in,
+    total_in, unfinished, xor_twice, zeros_taken
+from Rattle.opaque_lattice.specs.Hmac use Keyed, block_key, hkdf_block, hkdf_blocks, hmac, inner_pad, outer_pad, xor_each
+from Rattle.opaque_lattice.specs.Sha512 use
+    add_words, big_sigma0, big_sigma1, ch, compress, digest, extend, feed, initial_hash, maj, next_word,
+    padding, round, round_constants, rounds, running, schedule, sha512, small_sigma0, small_sigma1, state_after,
+    words
+from RattleGenerated.Prelude use
+    List, Some, [], bit_and, bit_xor, drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleLanguage.Target use Target, address_space
+from native.Bits use bit_and-two-pow-sub-one, bit_not_of_lt
+from native.List use
+    drop-length, drop-replicate, drop_of_length-le, get_elem?, length-append, length-set, length-take_of_le,
+    replicate, set, take-length, take-nil, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+ruleset tactic = (with_elements, append_assoc, append-nil, drop_next, drop_of_length-le, take-length, drop-length)
+
+-- A count of the turns so far fits in a `usize`.
+pub next_turn : (target : Target) (i : ℕ) → i < 128 → (i + 1) % address_space target ≡ i + 1
+next_turn target i small = grind (tactic)
+
+-- ---- sha512
+
+pub sha512-compress-loop-j-preserved {𝓁} : sha512-compress-loop-j-preserved-goal {𝓁}
+sha512-compress-loop-j-preserved known =
+    let i : ℕ = known.loop-i.i in
+    let j : ℕ = known.loop-j.j in
+    let word : ℕ = known.loop-j.word in
+    let b : ℕ = known.element-block.value in
+    let block : List ℕ = known.args.block.now in
+    let next = next_turn known.target j omega in
+    let step = shift_in j word b known.loop-j-test.is (known.loop-j.invariant.0) known.ranges-block.value in
+    let result : known.word.result ≡ word * 256 + b = known.word.is ∙ step.0 in
+    let found : get_elem? (drop (8 * i) block) j ≡ Some b = at_drop (8 * i) block j ∙ known.element-block.is in
+    ( grind_qf only (next, result, step.1)
+    , grind_qf only (next, result, known.loop-j.invariant.1, take_next (drop (8 * i) block) j found,
+        of_big_endian-snoc (take j (drop (8 * i) block)) b)
+    )
+
+pub sha512-compress-loop-i-preserved {𝓁} : sha512-compress-loop-i-preserved-goal {𝓁}
+sha512-compress-loop-i-preserved known =
+    let i : ℕ = known.loop-i.i in
+    let word : ℕ = known.loop-j.word in
+    let block : List ℕ = known.args.block.now in
+    let next = next_turn known.target i omega in
+    let whole : known.loop-j.j ≡ 8 = omega only (known.loop-j.is-between, known.loop-j-test.is) in
+    let is : word ≡ of_big_endian (take 8 (drop (8 * i) block)) =
+        known.loop-j.invariant.1 ∙ ap (λ n. of_big_endian (take n (drop (8 * i) block))) whole in
+    let below : i < length known.loop-i.w = at_bound known.loop-i.w i known.element-w.is in
+    rw next (sym (load_step known.loop-i.w block i word known.loop-i-test.is below is) ∙ known.loop-i.invariant)
+
+pub sha512-compress-loop-i-2-init {𝓁} : sha512-compress-loop-i-2-init-goal {𝓁}
+sha512-compress-loop-i-2-init known =
+    let block : List ℕ = known.args.block.now in
+    let done : known.loop-i.i ≡ 16 = omega only (known.loop-i.is-between, known.loop-i-test.is) in
+    let loaded : take 16 known.loop-i.w ≡ words 16 block =
+        sym (append-nil (take 16 known.loop-i.w))
+        ∙ sym (ap (λ n. take n known.loop-i.w ++ words (16 - n) (drop (8 * n) block)) done) ∙ known.loop-i.invariant in
+    ap (extend 64) loaded
+
+pub sha512-compress-loop-i-2-preserved {𝓁} : sha512-compress-loop-i-2-preserved-goal {𝓁}
+sha512-compress-loop-i-2-preserved known =
+    let i : ℕ = known.loop-i-2.i in
+    let w : List ℕ = known.loop-i-2.w in
+    let next = next_turn known.target i omega in
+    let below : i < length w = at_bound w i known.element-w-5.is in
+    let low : 16 ≤ i = known.loop-i-2.is-between.0 in
+    let s0 : known.s0.result ≡ small_sigma0 known.element-w.value =
+        grind_qf only (known.s0.is, known.rotate_right.ensures.value, known.rotate_right-2.ensures.value) in
+    let s1 : known.s1.result ≡ small_sigma1 known.element-w-2.value =
+        grind_qf only (known.s1.is, known.rotate_right-3.ensures.value, known.rotate_right-4.ensures.value) in
+    let sum : known.wrapping_add-w.result
+        ≡ (known.s1.result + known.element-w-4.value + known.s0.result + known.element-w-3.value) % 2 ^ 64 =
+        omega only (known.wrapping_add.ensures.value, known.wrapping_add-2.ensures.value, known.wrapping_add-w.ensures.value) in
+    let word : known.wrapping_add-w.result ≡ next_word (take i w) =
+        sum
+        ∙ ap (λ s. (s + known.element-w-4.value + known.s0.result + known.element-w-3.value) % 2 ^ 64) s1
+        ∙ ap (λ s. (small_sigma1 known.element-w-2.value + known.element-w-4.value + s + known.element-w-3.value) % 2 ^ 64) s0
+        ∙ sym (next_word-is w i low (omega only (below)) known.element-w-2.is known.element-w-4.is known.element-w.is known.element-w-3.is) in
+    rw next (sym (schedule_step w i known.wrapping_add-w.result known.loop-i-2-test.is below word) ∙ known.loop-i-2.invariant)
+
+pub sha512-compress-loop-i-3-init {𝓁} : sha512-compress-loop-i-3-init-goal {𝓁}
+sha512-compress-loop-i-3-init known =
+    let w : List ℕ = known.loop-i-2.w in
+    let done : known.loop-i-2.i ≡ 80 =
+        omega only (known.loop-i-2.is-between.0, known.loop-i-2.is-between.1, known.loop-i-2-test.is) in
+    let filled : w ≡ schedule known.args.block.now =
+        sym (take_of_length-le w {i = 80} (omega only (known.ranges-loop-i-2.w-length)))
+        ∙ sym (ap (λ n. extend (80 - n) (take n w)) done) ∙ known.loop-i-2.invariant in
+    (known.ranges.h-length, ap (rounds known.args.h.old round_constants) filled)
+
+pub sha512-compress-loop-i-3-preserved {𝓁} : sha512-compress-loop-i-3-preserved-goal {𝓁}
+unfolding round_constants
+sha512-compress-loop-i-3-preserved known =
+    let i : ℕ = known.loop-i-3.i in
+    let v : List ℕ = known.loop-i-3.v in
+    let a = known.element-v.value in
+    let b = known.element-v-2.value in
+    let c = known.element-v-3.value in
+    let d = known.element-v-4.value in
+    let e = known.element-v-5.value in
+    let f = known.element-v-6.value in
+    let g = known.element-v-7.value in
+    let h = known.element-v-8.value in
+    let k = known.element-value.value in
+    let w = known.element-w.value in
+    let next = next_turn known.target i omega in
+    let whole : v ≡ [ a, b, c, d, e, f, g, h ] =
+        eight v known.ranges-loop-i-3.v-length known.element-v.is known.element-v-2.is known.element-v-3.is known.element-v-4.is
+            known.element-v-5.is known.element-v-6.is known.element-v-7.is known.element-v-8.is in
+    let s1 : known.s1.result ≡ big_sigma1 e =
+        grind_qf only (known.s1.is, known.rotate_right-5.ensures.value, known.rotate_right-6.ensures.value, known.rotate_right-7.ensures.value) in
+    let s0 : known.s0.result ≡ big_sigma0 a =
+        grind_qf only (known.s0.is, known.rotate_right-8.ensures.value, known.rotate_right-9.ensures.value, known.rotate_right-10.ensures.value) in
+    let chosen_is : known.ch.result ≡ ch e f g =
+        known.ch.is ∙ ap (λ n. bit_xor (bit_and e f) (bit_and n g)) (sym (bit_not_of_lt 64 e known.ranges-e.e)) in
+    let t1 : ℕ = (h + big_sigma1 e + ch e f g + k + w) % 2 ^ 64 in
+    let t2 : ℕ = (big_sigma0 a + maj a b c) % 2 ^ 64 in
+    let first : known.wrapping_add-t1.result ≡ t1 =
+        omega only (known.wrapping_add-3.ensures.value, known.wrapping_add-4.ensures.value,
+            known.wrapping_add-5.ensures.value, known.wrapping_add-t1.ensures.value)
+        ∙ ap (λ s. (h + s + known.ch.result + k + w) % 2 ^ 64) s1
+        ∙ ap (λ s. (h + big_sigma1 e + s + k + w) % 2 ^ 64) chosen_is in
+    let new_a : known.wrapping_add-7.result ≡ (t1 + t2) % 2 ^ 64 =
+        omega only (known.wrapping_add-6.ensures.value, known.wrapping_add-7.ensures.value, first, s0, known.maj.is) in
+    let new_e : known.wrapping_add-8.result ≡ (d + t1) % 2 ^ 64 =
+        known.wrapping_add-8.ensures.value ∙ ap (λ t. (d + t) % 2 ^ 64) first in
+    let new_v =
+        ap (λ x. x ∷ a ∷ b ∷ c ∷ known.wrapping_add-8.result ∷ [ e, f, g ]) new_a
+        ∙ ap (λ x. (t1 + t2) % 2 ^ 64 ∷ a ∷ b ∷ c ∷ x ∷ [ e, f, g ]) new_e in
+    let step = rounds_step v round_constants known.loop-i-2.w i known.element-value.is known.element-w.is in
+    let D = drop (i + 1) round_constants in
+    let E = drop (i + 1) known.loop-i-2.w in
+    (refl, rw next (ap (λ x. rounds x D E) (new_v ∙ sym (ap (λ x. round x k w) whole)) ∙ sym step ∙ known.loop-i-3.invariant.1))
+
+pub sha512-compress-loop-i-4-preserved {𝓁} : sha512-compress-loop-i-4-preserved-goal {𝓁}
+sha512-compress-loop-i-4-preserved known =
+    let i : ℕ = known.loop-i-4.i in
+    let next = next_turn known.target i omega in
+    rw next (sym (add_step known.loop-i-4.h known.loop-i-3.v i known.wrapping_add-h.result
+        known.element-h.is known.element-v.is known.wrapping_add-h.ensures.value) ∙ known.loop-i-4.invariant)
+
+pub sha512-compress-returns {𝓁} : sha512-compress-returns-goal {𝓁}
+unfolding compress
+sha512-compress-returns known =
+    let h : List ℕ = known.loop-i-4.h in
+    let v : List ℕ = known.loop-i-3.v in
+    let block : List ℕ = known.args.block.now in
+    let all : known.loop-i-4.i ≡ 8 = omega only (known.loop-i-4.is-between, known.loop-i-4-test.is) in
+    let last : known.loop-i-3.i ≡ 80 = omega only (known.loop-i-3.is-between, known.loop-i-3-test.is) in
+    let none_h : drop 8 h ≡ [] = drop_of_length-le h {i = 8} (omega only (known.ranges-loop-i-4.h-length)) in
+    let none_k : drop 80 round_constants ≡ [] = drop_of_length-le round_constants {i = 80} (omega only (length-round_constants)) in
+    let v_is : v ≡ rounds known.args.h.old round_constants (schedule block) =
+        sym (ap (λ ks. rounds v ks (drop 80 known.loop-i-2.w)) none_k)
+        ∙ sym (ap (λ n. rounds v (drop n round_constants) (drop n known.loop-i-2.w)) last) ∙ known.loop-i-3.invariant.1 in
+    known.end-h
+    ∙ sym (append-nil h)
+    ∙ ap (λ x. x ++ []) (sym (take_of_length-le h {i = 8} (omega only (known.ranges-loop-i-4.h-length))))
+    ∙ sym (ap (λ x. take 8 h ++ add_words x (drop 8 v)) none_h)
+    ∙ sym (ap (λ n. take n h ++ add_words (drop n h) (drop n v)) all)
+    ∙ known.loop-i-4.invariant
+    ∙ ap (add_words known.args.h.old) v_is
+
+pub sha512-impl-Sha512-new-returns {𝓁} : sha512-impl-Sha512-new-returns-goal {𝓁}
+unfolding initial_hash state_after
+sha512-impl-Sha512-new-returns known = refl
+
+pub sha512-impl-Sha512-reset-returns {𝓁} : sha512-impl-Sha512-reset-returns-goal {𝓁}
+unfolding initial_hash state_after
+sha512-impl-Sha512-reset-returns known = known.end-self
+
+pub sha512-impl-Sha512-update-loop-b-preserved {𝓁} : sha512-impl-Sha512-update-loop-b-preserved-goal {𝓁}
+sha512-impl-Sha512-update-loop-b-preserved known =
+    let pos : ℕ = known.loop-b.self-pos in
+    let buf : List ℕ = known.loop-b.self-buf in
+    let hash : List ℕ = known.loop-b.self-h in
+    let total : ℕ = known.wrapping_add-total.result in
+    let b : ℕ = known.in-Some.field-0.now in
+    let rest = known.borrow-next.new in
+    let small : pos < 128 = known.loop-b.invariant.0 in
+    let before = known.loop-b.invariant.1 in
+    let size : length buf ≡ 128 = known.ranges-loop-b.self-buf-length in
+    let items : known.loop-b.b-iterator ≡ b ∷ rest = grind (tactic) in
+    let held : length (take pos buf) ≡ pos = length-take_of_le pos buf (omega only (size, small)) in
+    let written : take (pos + 1) (set buf pos b) ≡ take pos buf ++ [ b ] = written_next buf pos b (omega only (size, small)) in
+    let one_more = sym (ap (feed hash (take pos buf) total) items) ∙ before in
+    elim known.if-pos-eq128.branch [
+      | inl way ↦
+          let full : set buf pos b ≡ take pos buf ++ [ b ] =
+              sym (take_of_length-le (set buf pos b) {i = pos + 1} (omega only (length-set buf pos b, size, way.if-pos-eq128.is))) ∙ written in
+          let hash_is = way.self-h-is ∙ way.compress.ensures.value ∙ ap (compress hash) full in
+          ( omega only (way.self-pos-is)
+          , ap (λ p. feed known.if-pos-eq128.self-h (take p (set buf pos b)) total rest) way.self-pos-is
+            ∙ ap (λ h. feed h [] total rest) hash_is
+            ∙ sym (feed-full hash (take pos buf) total b rest (omega only (held, way.if-pos-eq128.is))) ∙ one_more
+          )
+      | inr way ↦
+          let less : pos < 127 = grind only (way.if-pos-eq128.is, small) in
+          ( omega only (way.self-pos-is, less)
+          , ap (λ p. feed known.if-pos-eq128.self-h (take p (set buf pos b)) total rest) way.self-pos-is
+            ∙ ap (λ h. feed h (take (pos + 1) (set buf pos b)) total rest) way.self-h-is
+            ∙ ap (λ p. feed hash p total rest) written
+            ∙ sym (feed-more hash (take pos buf) total b rest (omega only (held, less))) ∙ one_more
+          )
+    ]
+
+pub sha512-impl-Sha512-update-returns {𝓁} : sha512-impl-Sha512-update-returns-goal {𝓁}
+unfolding state_after
+sha512-impl-Sha512-update-returns known m start =
+    let new : List ℕ = known.args.«data».now in
+    let total : ℕ = known.wrapping_add-total.result in
+    let old = sym known.fields_of-self.is ∙ start in
+    let done : known.loop-b.b-iterator ≡ [] = grind (tactic) in
+    let counted : total ≡ length (m ++ new) % 2 ^ 128 =
+        omega only (known.wrapping_add-total.ensures.value, known.len.ensures.value, ap total_in old, length-append m new) in
+    known.end-self
+    ∙ sym (ap (feed known.loop-b.self-h (take known.loop-b.self-pos known.loop-b.self-buf) total) done)
+    ∙ known.loop-b.invariant.1
+    ∙ ap (λ h. feed h (take known.fields_of-self.pos known.fields_of-self.buf) total new) (ap hash_in old)
+    ∙ ap (λ p. feed (hash_of m) p total new) (ap pending_in old)
+    ∙ feed-after new m total
+    ∙ ap (running (hash_of (m ++ new)) (rest_of (m ++ new))) counted
+
+pub sha512-impl-Sha512-finish-loop-i-preserved {𝓁} : sha512-impl-Sha512-finish-loop-i-preserved-goal {𝓁}
+sha512-impl-Sha512-finish-loop-i-preserved known =
+    let i : ℕ = known.loop-i.i in
+    let out : List ℕ = known.loop-i.out in
+    let hash : List ℕ = known.fields_of-self-2.h in
+    let word : ℕ = known.element-self-h.value / 2 ^ (56 - 8 * (i % 8)) in
+    let next = next_turn known.target i omega in
+    let at : get_elem? (digest hash) i ≡ Some (word % 256) = digest-at hash i known.element-self-h.is in
+    let byte : bit_and word 255 ≡ word % 256 = bit_and-two-pow-sub-one 8 word in
+    let step : take (i + 1) (set out i (bit_and word 255)) ++ drop (i + 1) (digest hash) ≡ take i out ++ drop i (digest hash) =
+        ap (λ x. take (i + 1) (set out i x) ++ drop (i + 1) (digest hash)) byte
+        ∙ ap (λ x. x ++ drop (i + 1) (digest hash)) (written_next out i (word % 256) (at_bound out i known.element-out.is))
+        ∙ append_assoc (take i out) [ word % 256 ] (drop (i + 1) (digest hash))
+        ∙ ap (λ x. take i out ++ x) (sym (drop_next (digest hash) i at)) in
+    rw next (step ∙ known.loop-i.invariant)
+
+pub sha512-impl-Sha512-finish-returns {𝓁} : sha512-impl-Sha512-finish-returns-goal {𝓁}
+unfolding replicate sha512 state_after
+sha512-impl-Sha512-finish-returns known m start =
+    let hash : List ℕ = known.fields_of-self-2.h in
+    let out : List ℕ = known.loop-i.out in
+    let zeros : List ℕ = known.index.result.now in
+    let bits : List ℕ = known.to_be_bytes-bits.result in
+    let old = sym known.fields_of-self.is ∙ start in
+    let pos_small : known.fields_of-self.pos < 128 = known.invariant_of-self.within in
+    let held : length (take known.fields_of-self.pos known.fields_of-self.buf) ≡ known.fields_of-self.pos =
+        length-take_of_le known.fields_of-self.pos known.fields_of-self.buf (omega only (known.ranges-fields_of-self.self-buf-length, pos_small)) in
+    let pos_is : known.fields_of-self.pos ≡ length m % 128 =
+        sym held ∙ ap (λ r. length (pending_in r)) old ∙ length-rest_of m in
+    let zeros_are : zeros ≡ replicate ((239 - known.fields_of-self.pos) % 128) 0 =
+        known.index.ensures.value ∙ ap (λ n. take {A = ℕ} n (replicate 128 0)) known.zeros.is
+        ∙ zeros_taken ((239 - known.fields_of-self.pos) % 128) omega in
+    let bits_are = known.to_be_bytes-bits.ensures.value ∙ ap (big_endian 16) known.wrapping_mul.ensures.value in
+    let one = known.update.ensures.value m start in
+    let two = known.update-2.ensures.value (m ++ [ 128 ]) one in
+    let three = known.update-3.ensures.value ((m ++ [ 128 ]) ++ zeros) two in
+    let message = padding-is (length m) known.fields_of-self.total known.fields_of-self.pos zeros bits m refl pos_is
+        (ap total_in old) zeros_are bits_are in
+    let hash_is : hash ≡ hash_of (m ++ padding (length m)) =
+        ap hash_in (sym known.fields_of-self-2.is ∙ three) ∙ ap hash_of message in
+    let all : known.loop-i.i ≡ 64 = omega only (known.loop-i.is-between, known.loop-i-test.is) in
+    let none : drop 64 (digest hash) ≡ [] =
+        drop_of_length-le (digest hash) {i = 64} (omega only (length-digest hash, known.ranges-fields_of-self-2.self-h-length)) in
+    known.end-out
+    ∙ sym (append-nil out)
+    ∙ ap (λ x. x ++ []) (sym (take_of_length-le out {i = 64} (omega only (known.ranges-loop-i.out-length))))
+    ∙ ap (λ x. take 64 out ++ x) (sym none)
+    ∙ sym (ap (λ n. take n out ++ drop n (digest hash)) all)
+    ∙ known.loop-i.invariant
+    ∙ ap digest hash_is
+
+-- ---- hmac
+
+pub hmac-impl-HmacSha512-start-returns {𝓁} : hmac-impl-HmacSha512-start-returns-goal {𝓁}
+hmac-impl-HmacSha512-start-returns known =
+    let key : List ℕ = known.args.key.now in
+    let pad : List ℕ = known.if-len-gt128.pad in
+    let inner : List ℕ = known.borrow-iter_mut.new in
+    let outer : List ℕ = known.borrow-iter_mut-2.new in
+    let filled : pad ≡ block_key key =
+        elim known.if-len-gt128.branch [
+          | inl way ↦
+              let hashed : List ℕ = way.borrow-finish.new in
+              let is : hashed ≡ sha512 key =
+                  way.finish.ensures.value key (way.update.ensures.value [] way.reset.ensures.value) in
+              let copied : way.borrow-index.new ≡ hashed ++ drop 64 (replicate 128 0) = grind only (way.index.ensures.value, way.copy_from_slice.ensures.value) in
+              way.pad-is ∙ copied ∙ ap (λ z. hashed ++ z) (drop-replicate 64 128 0)
+              ∙ sym (block_key-long key hashed (omega only (way.if-len-gt128.is, known.len.ensures.value)) is way.ranges-returned-hashed.hashed-length)
+          | inr way ↦
+              let copied : way.borrow-index-else-len-gt128.new ≡ key ++ drop (length key) (replicate 128 0) = grind only (way.index-else-len-gt128.ensures.value, way.copy_from_slice-else-len-gt128.ensures.value, way.len-else-len-gt128.ensures.value) in
+              way.pad-is ∙ copied ∙ ap (λ z. key ++ z) (drop-replicate (length key) 128 0)
+              ∙ sym (block_key-short key (omega only (way.if-len-gt128.is, known.len.ensures.value)))
+        ] in
+    let inner_is : inner ≡ xor_each 0x36 pad = grind only (known.iter_mut.ensures.value, known.loop-b.invariant, known.next.ensures.value, known.in-None.is, known.drop-b-iterator) in
+    let outer_is : outer ≡ xor_each 106 inner = grind only (known.iter_mut-2.ensures.value, known.loop-b-2.invariant, known.next-2.ensures.value, known.in-None-next.is, known.drop-b-iterator-2) in
+    let inner_pad_is : inner ≡ inner_pad key ++ [] = inner_is ∙ ap (xor_each 0x36) filled ∙ sym (append-nil (inner_pad key)) in
+    let outer_pad_is : outer ≡ outer_pad key =
+        outer_is ∙ ap (xor_each 106) inner_is ∙ xor_twice pad ∙ ap (xor_each 0x5c) filled in
+    let inner_state = known.update-2.ensures.value [] known.reset-2.ensures.value ∙ ap state_after inner_pad_is in
+    let outer_state = known.update-3.ensures.value [] known.reset-3.ensures.value ∙ ap state_after outer_pad_is in
+    (ap (λ s. s.inner) known.end-self ∙ inner_state, ap (λ s. s.outer) known.end-self ∙ outer_state)
+
+pub hmac-impl-HmacSha512-finish-returns {𝓁} : hmac-impl-HmacSha512-finish-returns-goal {𝓁}
+unfolding hmac
+hmac-impl-HmacSha512-finish-returns known key m keyed =
+    let digest_is : known.borrow-finish.new ≡ sha512 (inner_pad key ++ m) = known.finish.ensures.value (inner_pad key ++ m) (keyed.0) in
+    known.finish-2.ensures.value (outer_pad key ++ known.borrow-finish.new) (known.update.ensures.value (outer_pad key) (keyed.1))
+    ∙ ap (λ d. sha512 (outer_pad key ++ d)) digest_is
+
+-- ---- hkdf
+
+pub hkdf-expand-loop-out-init {𝓁} : hkdf-expand-loop-out-init-goal {𝓁}
+hkdf-expand-loop-out-init known =
+    (omega, (λ positive. absurd omega), refl, known.with_capacity-out.ensures.value ∙ sym (take-nil known.args.len))
+
+pub hkdf-expand-overflow_add-counter {𝓁} : hkdf-expand-overflow_add-counter-goal {𝓁}
+hkdf-expand-overflow_add-counter known =
+    let so_far = known.loop-out.invariant in
+    let short : length known.loop-out.out < known.args.len = omega only (known.loop-out-test.is, known.len.ensures.value) in
+    let less = (unfinished (hkdf_blocks known.args.prk.now known.args.info.now known.loop-out.counter) known.loop-out.out
+        known.args.len (64 * known.loop-out.counter) (so_far.2) (so_far.3) short).0 in
+    let bound : known.args.len ≤ 16320 = known.requires in
+    omega only (less, bound)
+
+pub hkdf-expand-overflow_sub-take {𝓁} : hkdf-expand-overflow_sub-take-goal {𝓁}
+hkdf-expand-overflow_sub-take known =
+    omega only (known.loop-out-test.is, known.len.ensures.value, known.len-2.ensures.value)
+
+pub hkdf-expand-index-requires {𝓁} : hkdf-expand-index-requires-goal {𝓁}
+hkdf-expand-index-requires known =
+    omega (known.min-take.ensures.value, known.ranges-returned-prev.prev-length)
+
+pub hkdf-expand-loop-out-preserved {𝓁} : hkdf-expand-loop-out-preserved-goal {𝓁}
+hkdf-expand-loop-out-preserved known =
+    let prk : List ℕ = known.args.prk.now in
+    let info : List ℕ = known.args.info.now in
+    let len : ℕ = known.args.len in
+    let c : ℕ = known.loop-out.counter in
+    let new : List ℕ = known.borrow-finish.new in
+    let out : List ℕ = known.loop-out.out in
+    let blocks : List ℕ = hkdf_blocks prk info c in
+    let so_far = known.loop-out.invariant in
+    let short : length out < len = omega only (known.loop-out-test.is, known.len.ensures.value) in
+    let whole = unfinished blocks out len (64 * c) (so_far.2) (so_far.3) short in
+    let next : known.counter.result ≡ suc c = omega only (known.counter.is) in
+    let first : Keyed prk (hkdf_block prk info c) known.if-counter-gt0.m.inner known.if-counter-gt0.m.outer =
+        elim known.if-counter-gt0.branch [
+          | inl way ↦
+              rw way.m-is (rw (sym (so_far.1 way.if-counter-gt0.is))
+                  (way.update.ensures.value prk [] known.start.ensures.value))
+          | inr way ↦
+              let zero_is : c ≡ 0 = omega only (way.if-counter-gt0.is) in
+              rw way.m-is (rw zero_is known.start.ensures.value)
+        ] in
+    let fed = known.update-3.ensures.value prk (hkdf_block prk info c ++ info)
+        (known.update-2.ensures.value prk (hkdf_block prk info c) first) in
+    let block_is : new ≡ hkdf_block prk info (suc c) =
+        known.finish.ensures.value prk ((hkdf_block prk info c ++ info) ++ [ known.counter.result ]) fed
+        ∙ ap (λ n. hmac prk ((hkdf_block prk info c ++ info) ++ [ n ])) next in
+    let size : length new ≡ 64 = known.ranges-returned-prev.prev-length in
+    let longer : length (blocks ++ new) ≡ 64 * suc c = omega (length-append blocks new, so_far.2, size) in
+    let appended : known.borrow-extend_from_slice.new ≡ out ++ take (min (len - 64 * c) 64) new = grind (tactic) in
+    let all : known.borrow-extend_from_slice.new ≡ take len (blocks ++ new) =
+        appended ∙ ap (λ o. o ++ take (min (len - 64 * c) 64) new) (whole.1)
+        ∙ next_block blocks new len (64 * c) (so_far.2) (whole.0) size in
+    rw next
+        ( omega only (whole.0)
+        , (λ _. block_is)
+        , sym (ap (λ b. length (blocks ++ b)) block_is) ∙ longer
+        , all ∙ ap (λ b. take len (blocks ++ b)) block_is
+        )
+
+pub hkdf-expand-loop-out-smaller {𝓁} : hkdf-expand-loop-out-smaller-goal {𝓁}
+hkdf-expand-loop-out-smaller known = omega only (known.counter.is, known.counter.range)
+
+pub hkdf-expand-returns {𝓁} : hkdf-expand-returns-goal {𝓁}
+hkdf-expand-returns known =
+    let len : ℕ = known.args.len in
+    let c : ℕ = known.loop-out.counter in
+    let blocks : ℕ → List ℕ = hkdf_blocks known.args.prk.now known.args.info.now in
+    let so_far = known.loop-out.invariant in
+    let enough : len ≤ length known.loop-out.out = omega only (known.loop-out-test.is, known.len.ensures.value) in
+    let reached = finished (blocks c) known.loop-out.out len (64 * c) (so_far.2) (so_far.3) enough in
+    let count : c ≡ (len + 63) / 64 = omega only (reached, so_far.0) in
+    so_far.3 ∙ ap (λ n. take len (blocks n)) count

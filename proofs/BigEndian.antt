@@ -18,7 +18,7 @@ pub length-big_endian : (count n : ℕ) → length (big_endian count n) ≡ coun
 length-big_endian zero n = refl
 length-big_endian (suc count) n = grind_qf (length-big_endian count n)
 
-next_power : (count : ℕ) → 2 ^ (8 * suc count) ≡ 2 ^ (8 * count) * 256
+pub next_power : (count : ℕ) → 2 ^ (8 * suc count) ≡ 2 ^ (8 * count) * 256
 next_power count =
     let eight : 8 * suc count ≡ 8 * count + 8 = omega in
     ap (λ e. 2 ^ e) eight ∙ pow-add 2 (8 * count) 8

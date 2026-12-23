@@ -50,6 +50,7 @@ pub fn run(check: &mut dyn FnMut(&str, bool)) {
 
     for (salt, ikm, info, len, prk_want, okm_want) in v::HKDF {
         let prk = hkdf::extract(&pattern(salt, 4), &pattern(ikm, 5));
+        assert!(len <= hkdf::MAX_LEN);
         let okm = hkdf::expand(&prk, &pattern(info, 6), len);
         let ok = hex::encode(&prk) == prk_want && okm.len() == len && hex::encode(&sha512(&okm)) == okm_want;
         check(&format!("hkdf salt {} ikm {} info {} len {}", salt, ikm, info, len), ok);

@@ -6,8 +6,8 @@ oblivious and stays secure against malicious clients. Every primitive is
 implemented here from scratch: no external crates.
 
 > **Research code.** Nothing here is audited, Rattle itself is a research
-> preview, and the build proves memory safety, not correctness. Do not
-> deploy it.
+> preview, and the build proves memory safety and the correctness of a few
+> modules, not security. Do not deploy it.
 
 ```bash
 rattle-run .                       # build and run every test (~1 s to build)
@@ -30,12 +30,16 @@ contracts, which the build proves for every input:
 |---|---|
 | `wipe` | Every element is the default afterwards, and the length is the same |
 | `masks` | `ct_eq` is true exactly for equal slices; `select` gives `a` or `b` |
+| `sha512` | SHA-512 equals FIPS 180-4's definition (`specs/Sha512.antt`), however the message is split between calls |
+| `hmac`, `hkdf` | HMAC-SHA512 and HKDF-SHA512 equal the definitions of RFC 2104 and RFC 5869 (`specs/Hmac.antt`) |
 | `wire`, `wire_roundtrip` | Decoding undoes encoding; a wrong tag, short input and trailing bytes are refused |
 | `pool_request` | Pool's 12-bit and 4-bit packing, and the whole request, survive a roundtrip |
 | `pool_limb` | One limb of Pool, run by both parties, gives `floor((<a, sk> mod Q) / DELTA)`, if the OTs deliver what they should |
 
 `pool_limb` rests on `proofs/PoolCorrect.antt`, which proves the arithmetic for
-every `p` and `Δ`. No contract says anything about secrecy or timing. All other
+every `p` and `Δ`. The build also runs the hash specs on published examples, and
+proves that SHA-512's constants are the roots of primes that the standard says
+they are, so the specs themselves are checked. No contract says anything about secrecy or timing. All other
 functional claims rest on the 578 tests.
 
 This started as a Rust crate. That crate's OPRF was not oblivious: it sent

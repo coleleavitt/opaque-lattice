@@ -1,0 +1,49 @@
+-- HMAC-SHA512 (RFC 2104) and HKDF-SHA512 (RFC 5869), over bytes.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.opaque_lattice.specs.Sha512 use Running, sha512, state_after
+from RattleGenerated.Prelude use List, [], bit_xor, cond, length, take, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌, ◌≡◌
+from native.Bool use ltb
+from native.List use replicate
+
+abbrev pub xor_each : (mask : ℕ) → List ℕ → List ℕ
+xor_each mask [] = []
+xor_each mask (x ∷ xs) = bit_xor x mask ∷ xor_each mask xs
+
+-- RFC 2104, section 2. A block is B = 128 bytes. A longer key is hashed first, and zeros fill the block.
+abbrev pub short_key : (key : List ℕ) → List ℕ
+short_key key = cond (ltb 128 (length key)) (sha512 key) key
+
+unfoldable pub block_key : (key : List ℕ) → List ℕ
+block_key key = short_key key ++ replicate (128 - length (short_key key)) 0
+
+abbrev pub inner_pad : (key : List ℕ) → List ℕ
+inner_pad key = xor_each 0x36 (block_key key)
+
+abbrev pub outer_pad : (key : List ℕ) → List ℕ
+outer_pad key = xor_each 0x5c (block_key key)
+
+unfoldable pub hmac : (key message : List ℕ) → List ℕ
+hmac key message = sha512 (outer_pad key ++ sha512 (inner_pad key ++ message))
+
+-- What the two hashers of a keyed HMAC hold after `message`.
+abbrev pub Keyed : (key message : List ℕ) (inner outer : Running) → Type 0
+Keyed key message inner outer =
+    (inner ≡ state_after (inner_pad key ++ message)) × (outer ≡ state_after (outer_pad key))
+
+-- RFC 5869, section 2.2. No salt means a salt of 64 zeros, and the empty one gives the same.
+abbrev pub hkdf_extract : (salt ikm : List ℕ) → List ℕ
+hkdf_extract salt ikm = hmac salt ikm
+
+-- Section 2.3: T(n), then T(1) | .. | T(n), then the first `len` bytes of them. The counter is one byte, so the RFC
+-- has no `len` above 255 * 64.
+abbrev pub hkdf_block : (prk info : List ℕ) (n : ℕ) → List ℕ
+hkdf_block prk info zero = []
+hkdf_block prk info (suc n) = hmac prk (hkdf_block prk info n ++ info ++ [ suc n ])
+
+abbrev pub hkdf_blocks : (prk info : List ℕ) (n : ℕ) → List ℕ
+hkdf_blocks prk info zero = []
+hkdf_blocks prk info (suc n) = hkdf_blocks prk info n ++ hkdf_block prk info (suc n)
+
+abbrev pub hkdf_expand : (prk info : List ℕ) (len : ℕ) → List ℕ
+hkdf_expand prk info len = take len (hkdf_blocks prk info ((len + 63) / 64))

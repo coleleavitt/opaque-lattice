@@ -1,4 +1,8 @@
-//! HMAC-SHA512 (RFC 2104) and a constant-time comparison.
+//! HMAC-SHA512, proved equal to RFC 2104's definition in `specs/Hmac.antt`, and
+//! a constant-time comparison. `specs.Keyed key m` says that the two hashers
+//! are keyed with `key` and have taken in the message `m`.
+
+#![dialect(Rattle)]
 
 use crate::sha512::{BLOCK_LEN, Sha512};
 use crate::zeroize::wipe;
@@ -6,6 +10,7 @@ use crate::zeroize::wipe;
 pub use crate::masks::ct_eq;
 
 /// Used in place, since a move would leave a copy of the keyed state on the stack.
+#[derive(Drop)]
 pub struct HmacSha512 {
     inner: Sha512,
     outer: Sha512,
@@ -13,12 +18,16 @@ pub struct HmacSha512 {
 
 impl HmacSha512 {
     /// `start` has to follow.
+    #[total]
     pub fn new() -> HmacSha512 {
         HmacSha512 { inner: Sha512::new(), outer: Sha512::new() }
     }
 
     /// Starts a message under `key`.
-    pub fn start(&mut self, key: &[u8]) {
+    #[total]
+    pub fn start(&mut self, key: &[u8])
+        ensures { specs.Keyed key.now [] self.new.inner self.new.outer }
+    {
         let mut pad = [0u8; BLOCK_LEN];
         if key.len() > BLOCK_LEN {
             self.inner.reset();
@@ -43,18 +52,30 @@ impl HmacSha512 {
         wipe(&mut pad);
     }
 
-    pub fn update(&mut self, data: &[u8]) {
+    #[total]
+    pub fn update(&mut self, data: &[u8])
+        ensures {
+            (key m : List ℕ) → specs.Keyed key m self.old.inner self.old.outer
+                → specs.Keyed key (m ++ data.now) self.new.inner self.new.outer
+        }
+    {
         self.inner.update(data);
     }
 
-    pub fn finish(&mut self, out: &mut [u8; 64]) {
+    #[total]
+    pub fn finish(&mut self, out: &mut [u8; 64])
+        ensures { (key m : List ℕ) → specs.Keyed key m self.old.inner self.old.outer → out.new ≡ specs.hmac key m }
+    {
         self.inner.finish(out);
         self.outer.update(out);
         self.outer.finish(out);
     }
 }
 
-pub fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
+#[total]
+pub fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64]
+    ensures { result ≡ specs.hmac key.now msg.now }
+{
     let mut m = HmacSha512::new();
     m.start(key);
     m.update(msg);

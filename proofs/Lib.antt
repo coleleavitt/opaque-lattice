@@ -2,8 +2,12 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod BigEndian
+pub mod HmacExamples
 pub mod PoolCorrect
 pub mod PoolPacking
+pub mod Sha512Answers
+pub mod Sha512Examples
+pub mod Sha512Steps
 
 from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements

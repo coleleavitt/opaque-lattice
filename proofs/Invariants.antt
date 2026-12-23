@@ -2,13 +2,17 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.opaque_lattice.crate.given use
-    masks-ct_eq-given, masks-select-given, pool_limb-answer-given, pool_limb-choose-given, pool_limb-evaluate-given,
-    pool_limb-flip-given, pool_limb-mask_elements-given, pool_limb-open_sum-given, pool_request-pack_12-given,
-    pool_request-pack_4-given, pool_request-unpack_12-given, pool_request-unpack_4-given, wipe-wipe-given
+    hkdf-expand-given, hmac-impl-HmacSha512-start-given, masks-ct_eq-given, masks-select-given,
+    pool_limb-answer-given, pool_limb-choose-given, pool_limb-evaluate-given, pool_limb-flip-given,
+    pool_limb-mask_elements-given, pool_limb-open_sum-given, pool_request-pack_12-given,
+    pool_request-pack_4-given, pool_request-unpack_12-given, pool_request-unpack_4-given, sha512-compress-given,
+    sha512-impl-Sha512-finish-given, sha512-impl-Sha512-update-given, wipe-wipe-given
 from Rattle.opaque_lattice.specs use
-    Every, chosen, flipped, inner, masked, negated_sum, opened_sum, pack12, pack4, reply, unpack12, unpack4
-from RattleGenerated.Prelude use
-    cond, drop, length, take, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌↔◌, ◌≡◌, ◌≤◌
+    Every, add_words, chosen, digest, extend, feed, flipped, hkdf_block, hkdf_blocks, inner, masked,
+    negated_sum, opened_sum, pack12, pack4, reply, round_constants, rounds, schedule, unpack12, unpack4, words,
+    xor_each
+from RattleGenerated.Prelude use cond, drop, length, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌↔◌, ◌≡◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
 from native.List use get_or
 
 abbrev pub wipe-wipe {𝓁} : (g : _) → wipe-wipe-given {𝓁, _} g
@@ -93,4 +97,51 @@ abbrev pub pool_limb-answer {𝓁} : pool_limb-answer-given {𝓁, _}
 pool_limb-answer = record {
   loop-k = λ now. (length now.y ≡ 16)
     × ((k : ℕ) → k < now.k → get_or now.y k 0 ≡ reply 256 16 now.sum now.corrected (λ i. get_or now.masks.now i 0) k);
+}
+
+abbrev pub hkdf-expand {𝓁} : hkdf-expand-given {𝓁, _}
+hkdf-expand = record {
+  loop-out = λ now.
+    let blocks = hkdf_blocks now.prk.now now.info.now now.counter in
+    (64 * now.counter < now.len + 64)
+    × (0 < now.counter → now.prev ≡ hkdf_block now.prk.now now.info.now now.counter)
+    × (length blocks ≡ 64 * now.counter)
+    × (now.out ≡ take now.len blocks);
+  loop-out-measure = λ now. 256 - now.counter;
+}
+
+abbrev pub hmac-impl-HmacSha512-start {𝓁} : hmac-impl-HmacSha512-start-given {𝓁, _}
+hmac-impl-HmacSha512-start = record {
+  loop-b = λ now.
+    now.b-iterator.rest.new ≡ xor_each 0x36 now.b-iterator.rest.old
+      → now.b-iterator-initial.rest.new ≡ xor_each 0x36 now.b-iterator-initial.rest.old;
+  loop-b-2 = λ now.
+    now.b-iterator.rest.new ≡ xor_each 0x6a now.b-iterator.rest.old
+      → now.b-iterator-initial.rest.new ≡ xor_each 0x6a now.b-iterator-initial.rest.old;
+}
+
+abbrev pub sha512-compress {𝓁} : sha512-compress-given {𝓁, _}
+sha512-compress = record {
+  loop-i = λ now. take now.i now.w ++ words (16 - now.i) (drop (8 * now.i) now.block.now) ≡ words 16 now.block.now;
+  loop-j = λ now. (now.word < 2 ^ (8 * now.j)) × (now.word ≡ of_big_endian (take now.j (drop (8 * now.i) now.block.now)));
+  loop-i-2 = λ now. extend (80 - now.i) (take now.i now.w) ≡ schedule now.block.now;
+  loop-i-3 = λ now. (length now.v ≡ 8)
+    × (rounds now.v (drop now.i round_constants) (drop now.i now.w)
+        ≡ rounds now.args.h.old round_constants (schedule now.block.now));
+  loop-i-4 = λ now. take now.i now.h.old ++ add_words (drop now.i now.h.old) (drop now.i now.v) ≡ add_words now.args.h.old now.v;
+}
+
+abbrev pub sha512-impl-Sha512-update {𝓁} : sha512-impl-Sha512-update-given {𝓁, _}
+sha512-impl-Sha512-update = record {
+  loop-b = λ now.
+    let start = now.fields_of-self-initial in
+    let self = now.fields_of-self in
+    (self.pos < 128)
+    × (feed self.h (take self.pos self.buf) self.total now.b-iterator
+        ≡ feed start.h (take start.pos start.buf) self.total now.data.now);
+}
+
+abbrev pub sha512-impl-Sha512-finish {𝓁} : sha512-impl-Sha512-finish-given {𝓁, _}
+sha512-impl-Sha512-finish = record {
+  loop-i = λ now. take now.i now.out.old ++ drop now.i (digest now.fields_of-self.h) ≡ digest now.fields_of-self.h;
 }

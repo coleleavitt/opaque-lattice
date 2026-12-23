@@ -1,8 +1,8 @@
 //! opaque-lattice, in Rattle.
 //!
 //! Most modules are written in Rattle's Rust dialect: overflow and bad indexes
-//! panic, and there are no contracts. `wipe`, `masks`, `wire`, `wire_roundtrip`,
-//! `pool_limb` and `pool_request` say `#![dialect(Rattle)]`, and have contracts
+//! panic, and there are no contracts. `wipe`, `masks`, `sha512`, `hmac`,
+//! `hkdf`, `wire`, `wire_roundtrip`, `pool_limb` and `pool_request` say `#![dialect(Rattle)]`, and have contracts
 //! with proofs in `proofs/`. Any other file can do the same.
 
 #![dialect(Rust)]
