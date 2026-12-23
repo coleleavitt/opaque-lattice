@@ -178,24 +178,30 @@ fn xor_word<C: Circuit>(c: &mut C, a: &[C::Wire; 32], b: &[C::Wire; 32]) -> [C::
 }
 
 /// The paper's PRF is AES-128. AES-256 is the choice for keys that have to
-/// withstand Grover's search.
+/// withstand Grover's search. AESOP-light uses Ascon-PRFShort, with a key of 128
+/// bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cipher {
     Aes128,
     Aes256,
+    AsconPrfShort,
 }
 
 impl Cipher {
-    /// Words of the key.
+    /// Words of an AES key. Ascon's key is in no round key.
     fn key_words(self) -> usize {
         match self {
             Cipher::Aes128 => 4,
             Cipher::Aes256 => 8,
+            Cipher::AsconPrfShort => 0,
         }
     }
 
     pub fn key_len(self) -> usize {
-        4 * self.key_words()
+        match self {
+            Cipher::AsconPrfShort => 16,
+            _ => 4 * self.key_words(),
+        }
     }
 
     fn rounds(self) -> usize {
@@ -204,7 +210,20 @@ impl Cipher {
 
     /// The AND gates of one encryption.
     pub fn ands(self) -> usize {
-        16 * self.rounds() * SBOX_ANDS
+        match self {
+            Cipher::AsconPrfShort => ASCON_ANDS,
+            _ => 16 * self.rounds() * SBOX_ANDS,
+        }
+    }
+
+    /// How many fresh authenticated bits the preprocessing needs for the right
+    /// inputs of four AND gates (`aesop_prep`). AES's S-box allows three
+    /// (`SLOT`); for Ascon the paper uses no such structure.
+    pub fn right_rank(self) -> usize {
+        match self {
+            Cipher::AsconPrfShort => 4,
+            _ => 3,
+        }
     }
 
     /// Whether word `i` of the round keys is the key or needs the S-box. The
@@ -213,19 +232,28 @@ impl Cipher {
         i < self.key_words() || i % 4 == 0 && (i % self.key_words() == 0 || self == Cipher::Aes256)
     }
 
-    /// The given words, in bits.
+    /// The given words, in bits. For Ascon the key.
     pub fn key_wires(self) -> usize {
-        32 * (0..4 * self.rounds() + 4).filter(|i| self.is_given(*i)).count()
+        match self {
+            Cipher::AsconPrfShort => 128,
+            _ => 32 * (0..4 * self.rounds() + 4).filter(|i| self.is_given(*i)).count(),
+        }
     }
 
     /// The AND gates of `key_schedule`.
     pub fn schedule_ands(self) -> usize {
-        4 * SBOX_ANDS * (self.key_wires() / 32 - self.key_words())
+        match self {
+            Cipher::AsconPrfShort => 0,
+            _ => 4 * SBOX_ANDS * (self.key_wires() / 32 - self.key_words()),
+        }
     }
 }
 
 /// The given words of the round keys. Bit `b` of byte `i` is wire `8 i + b`.
 pub fn key_schedule<C: Circuit>(c: &mut C, cipher: Cipher, key: &[C::Wire]) -> Vec<C::Wire> {
+    if cipher == Cipher::AsconPrfShort {
+        return key.to_vec();
+    }
     let nk = cipher.key_words();
     let mut out = key.to_vec();
     let mut w: Vec<[C::Wire; 32]> = (0..nk).map(|i| core::array::from_fn(|j| key[32 * i + j])).collect();
@@ -275,6 +303,9 @@ fn round_keys<C: Circuit>(c: &mut C, cipher: Cipher, key: &[C::Wire]) -> Vec<[C:
 /// are the output of `key_schedule`.
 pub fn encrypt<C: Circuit>(c: &mut C, cipher: Cipher, inputs: &[C::Wire]) -> Vec<C::Wire> {
     let (key, blocks) = inputs.split_at(cipher.key_wires());
+    if cipher == Cipher::AsconPrfShort {
+        return blocks.chunks_exact(128).flat_map(|x| ascon_prf_short(c, key, x)).collect();
+    }
     let w = round_keys(c, cipher, key);
     blocks.chunks_exact(128).flat_map(|x| encrypt_block(c, &w, x)).collect()
 }
@@ -316,6 +347,128 @@ fn encrypt_block<C: Circuit>(c: &mut C, w: &[[C::Wire; 32]], x: &[C::Wire]) -> V
         }
     }
     s
+}
+
+/// The AND gates of `ascon_prf_short`: five for each column of the S-box, less
+/// one in the first round and three in the last (Appendix C of the paper).
+pub const ASCON_ANDS: usize = 64 * (4 + 10 * 5 + 2);
+
+type Word<W> = [W; 64];
+
+/// Word `i` with each bit `j` from bit `j + n` of `a`.
+fn rotr<W: Copy>(a: &Word<W>, n: u32) -> Word<W> {
+    core::array::from_fn(|j| a[(j + n as usize) % 64])
+}
+
+fn linear<C: Circuit>(c: &mut C, a: &Word<C::Wire>, r: [u32; 2]) -> Word<C::Wire> {
+    let (x, y) = (rotr(a, r[0]), rotr(a, r[1]));
+    core::array::from_fn(|j| {
+        let t = c.xor(a[j], x[j]);
+        c.xor(t, y[j])
+    })
+}
+
+/// `!a & b`
+fn and_not<C: Circuit>(c: &mut C, a: C::Wire, b: C::Wire) -> C::Wire {
+    let t = c.and(a, b);
+    c.xor(t, b)
+}
+
+/// Ascon-PRFShort of a 16-byte message: `ascon::prf_short` as a circuit. Bit
+/// `b` of byte `i` is wire `8 i + b`, for the key, the message and the tag,
+/// which makes bit `j` of each 64-bit word wire `j` of its half.
+pub fn ascon_prf_short<C: Circuit>(c: &mut C, key: &[C::Wire], m: &[C::Wire]) -> Vec<C::Wire> {
+    let word = |w: &[C::Wire], i: usize| -> Word<C::Wire> { core::array::from_fn(|j| w[64 * i + j]) };
+    let first = crate::ascon::first_word(16);
+    let (k0, k1) = (word(key, 0), word(key, 1));
+    // The first round, whose word 0 is public. With `p` its bit:
+    // `!x4' & x0' = p & !x4' ^ x4 ^ (!x3 & x4')`, which the S-box also needs.
+    let (mut x1, mut x2, mut x3, mut x4) = (k0, k1, word(m, 0), word(m, 1));
+    let mut x0 = x0_first(c, first, &x4);
+    {
+        let mut t: [Word<C::Wire>; 5] = [x0, x1, x2, x3, x4];
+        for j in 0..64 {
+            let p = first >> j & 1 == 1;
+            let a2 = if crate::ascon::RC[0] >> j & 1 == 1 { c.not(x2[j]) } else { x2[j] };
+            let (y0, y1, y2, y3) = (x0[j], x1[j], c.xor(a2, x1[j]), x3[j]);
+            let y4 = c.xor(x4[j], x3[j]);
+            let t0 = and_not(c, y0, y1);
+            let t1 = and_not(c, y1, y2);
+            let t2 = and_not(c, y2, y3);
+            let t3 = and_not(c, y3, y4);
+            let s = c.xor(t3, x4[j]);
+            let t4 = if p { let n = c.not(y4); c.xor(n, s) } else { s };
+            t[0][j] = c.xor(y0, t1);
+            t[1][j] = c.xor(y1, t2);
+            t[2][j] = c.xor(y2, t3);
+            t[3][j] = c.xor(y3, t4);
+            t[4][j] = c.xor(y4, t0);
+        }
+        [x0, x1, x2, x3, x4] = finish_round(c, t);
+    }
+    for round in 1..11 {
+        let mut t: [Word<C::Wire>; 5] = [x0, x1, x2, x3, x4];
+        for j in 0..64 {
+            let a2 = if crate::ascon::RC[round] >> j & 1 == 1 { c.not(x2[j]) } else { x2[j] };
+            let y0 = c.xor(x0[j], x4[j]);
+            let y4 = c.xor(x4[j], x3[j]);
+            let y2 = c.xor(a2, x1[j]);
+            let y = [y0, x1[j], y2, x3[j], y4];
+            for i in 0..5 {
+                let n = and_not(c, y[(i + 1) % 5], y[(i + 2) % 5]);
+                t[i][j] = c.xor(y[i], n);
+            }
+        }
+        [x0, x1, x2, x3, x4] = finish_round(c, t);
+    }
+    // The last round needs words 3 and 4 only:
+    // `(!x3 & x4') ^ (!x4' & x0') = x0' ^ (x4' & !(x3 ^ x0'))`.
+    let (mut o3, mut o4) = (x3, x4);
+    for j in 0..64 {
+        let a2 = if crate::ascon::RC[11] >> j & 1 == 1 { c.not(x2[j]) } else { x2[j] };
+        let y0 = c.xor(x0[j], x4[j]);
+        let y4 = c.xor(x4[j], x3[j]);
+        let y2 = c.xor(a2, x1[j]);
+        let n0 = and_not(c, y0, x1[j]);
+        let u = c.xor(x3[j], y0);
+        let nu = c.not(u);
+        let m = c.and(y4, nu);
+        // Word 4 is y4 ^ (!y0 & x1); word 3 is x3 ^ (!y4 & y0) ^ word 2, and
+        // word 2 is y2 ^ (!x3 & y4), before the final NOT, which word 3 does
+        // not see.
+        let t3 = c.xor(x3[j], y2);
+        let t3 = c.xor(t3, y0);
+        o3[j] = c.xor(t3, m);
+        o4[j] = c.xor(y4, n0);
+    }
+    let o3 = linear(c, &o3, crate::ascon::ROT[3]);
+    let o4 = linear(c, &o4, crate::ascon::ROT[4]);
+    let mut out = Vec::with_capacity(128);
+    for (o, k) in [(o3, k0), (o4, k1)] {
+        for j in 0..64 {
+            out.push(c.xor(o[j], k[j]));
+        }
+    }
+    out
+}
+
+/// Word 0 after its first XOR in the first round: the public first word plus
+/// word 4.
+fn x0_first<C: Circuit>(c: &mut C, first: u64, x4: &Word<C::Wire>) -> Word<C::Wire> {
+    core::array::from_fn(|j| if first >> j & 1 == 1 { c.not(x4[j]) } else { x4[j] })
+}
+
+/// The S-box's last XORs and the linear layer.
+fn finish_round<C: Circuit>(c: &mut C, t: [Word<C::Wire>; 5]) -> [Word<C::Wire>; 5] {
+    let [mut t0, mut t1, mut t2, mut t3, t4] = t;
+    for j in 0..64 {
+        t1[j] = c.xor(t1[j], t0[j]);
+        t0[j] = c.xor(t0[j], t4[j]);
+        t3[j] = c.xor(t3[j], t2[j]);
+        t2[j] = c.not(t2[j]);
+    }
+    let w = [t0, t1, t2, t3, t4];
+    core::array::from_fn(|i| linear(c, &w[i], crate::ascon::ROT[i]))
 }
 
 /// Addition modulo 2^32 with 31 AND gates.

@@ -1,0 +1,526 @@
+//! Silent COTs from the code of HQC: AESOP-light's way to make most of its
+//! correlations (Appendix C of eprint 2026/3223).
+//!
+//! An instance turns COTs on a sparse vector `e = (e0, e1)` of `2 N` bits into
+//! `N` COTs on `u = e0 + h e1` in `F_2[X] / (X^N - 1)`, for a public random `h`.
+//! Keys and tags transform the same way, so `tag = key + u delta` still holds.
+//! That `u` looks random is the quasi-cyclic syndrome decoding problem of HQC
+//! (`N = 17669`), here with regular noise: one error in each of 75 intervals of
+//! each half. The paper gives the length and the 75 errors only; that each half
+//! has 75, as HQC's encryption noise does, is my reading.
+//!
+//! The sparse COTs come from Half-Tree (Guo et al., EUROCRYPT 2023): the holder
+//! of `delta` (the sender) builds for each interval a tree whose leaves sum to
+//! `delta`, and sends one value for each level. The other party (the receiver)
+//! learns all leaves but one with one setup COT for each level, and the missing
+//! leaf's position is its error. The setup COTs come from SoftSpokenOT.
+//!
+//! The paper does not say how the sender is kept honest. Here it is the check of
+//! Wolverine and Ferret: a random combination of all sparse COTs, masked with
+//! 128 setup COTs, that the receiver compares with the sender's. A sender that
+//! sends wrong values is caught unless it guessed something about the
+//! positions of the errors, and each guess is a predicate on them: a leak that
+//! the LPN-type assumption has to tolerate, as in Ferret. The receiver needs no
+//! check: it has no choice to make.
+
+use crate::aesop_cot::{Cots, Keys, Sid, domain, mask};
+use crate::keccak::Sponge;
+use crate::shake_block::{hash, wide};
+use crate::zeroize::wipe;
+use crate::{gf128, rng};
+
+pub const N: usize = 17669;
+/// Errors in each half.
+pub const NOISE: usize = 75;
+pub const DEPTH: usize = 8;
+const LEAVES: usize = 1 << DEPTH;
+/// Trees in an instance.
+pub const TREES: usize = 2 * NOISE;
+/// Setup COTs for the check.
+const CHECK: usize = 128;
+/// 64-bit words of a polynomial, with room for the transposition in blocks of
+/// 128 bits.
+const WORDS: usize = (N + 127) / 128 * 2;
+
+pub fn instances(outputs: usize) -> usize {
+    outputs.div_ceil(N)
+}
+
+/// Trees for `outputs` COTs.
+pub fn trees(outputs: usize) -> usize {
+    instances(outputs) * TREES
+}
+
+/// Setup COTs for `outputs` COTs: one for each level of each tree, then the
+/// check's.
+pub fn setup_cots(outputs: usize) -> usize {
+    trees(outputs) * DEPTH + CHECK
+}
+
+/// Where tree `t` of an instance puts its leaves: the start and the length of
+/// its interval in `e`.
+fn interval(t: usize) -> (usize, usize) {
+    let (half, i) = (t / NOISE, t % NOISE);
+    let start = i * N / NOISE;
+    (half * N + start, (i + 1) * N / NOISE - start)
+}
+
+/// All ones if `a == b`.
+#[inline(always)]
+fn equal(a: usize, b: usize) -> u128 {
+    let d = (a ^ b) as u64;
+    mask((d.wrapping_sub(1) >> 63) as u128)
+}
+
+/// A node's children are `H(x)` and `x + H(x)`, so the two sums of a level differ
+/// by the sum of the level before, which is `delta`.
+fn children(sid: &Sid, place: u64, nodes: &[u128]) -> Vec<u128> {
+    let mut out = Vec::with_capacity(2 * nodes.len());
+    for x in nodes {
+        let h = wide(&hash(domain::SILENT_TREE, sid, *x, &[place]), 0);
+        out.push(h);
+        out.push(x ^ h);
+    }
+    out
+}
+
+fn place(direction: u8, tree: usize, level: usize) -> u64 {
+    (direction as u64) << 48 | (tree as u64) << 8 | level as u64
+}
+
+/// The random combination of the check: `sum chi^i v_i` over all positions,
+/// first to last. Its second part is the same sum over the error bits.
+pub fn combine(chi: u128, values: &[u128], bits: Option<&[u8]>) -> (u128, u128) {
+    let (mut v, mut x) = (0u128, 0u128);
+    for i in 0..values.len() {
+        v = gf128::mul(v, chi) ^ values[i];
+        if let Some(b) = bits {
+            x = gf128::mul(x, chi) ^ b[i] as u128;
+        }
+    }
+    (v, x)
+}
+
+pub fn answer(sid: &Sid, direction: u8, value: u128) -> [u8; 32] {
+    let mut h = Sponge::sha3_256();
+    h.absorb(b"aesop/silent-check/v1");
+    for w in sid {
+        h.absorb(&w.to_le_bytes());
+    }
+    h.absorb(&[direction]);
+    h.absorb(&value.to_le_bytes());
+    let mut out = [0u8; 32];
+    h.squeeze(&mut out);
+    out
+}
+
+/// The sender: builds the trees and sends the sum of the left children of each
+/// level under the setup COT's key.
+pub struct Sender {
+    direction: u8,
+    delta: u128,
+    pub leaves: Vec<u128>,
+    /// The keys of the check's setup COTs.
+    check_keys: Vec<u128>,
+    outputs: usize,
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        wipe(&mut self.leaves);
+        wipe(&mut self.check_keys);
+        wipe(std::slice::from_mut(&mut self.delta));
+    }
+}
+
+/// `setup` holds `setup_cots(outputs)` keys. Returns the sender and its
+/// message.
+pub fn send(sid: &Sid, direction: u8, delta: u128, setup: &[u128], outputs: usize) -> (Sender, Vec<u128>) {
+    let count = trees(outputs);
+    let mut leaves = Vec::with_capacity(count * LEAVES);
+    let mut corrections = Vec::with_capacity(count * DEPTH);
+    for t in 0..count {
+        let first = u128::from_le_bytes(rng::bytes());
+        let mut nodes = vec![first, first ^ delta];
+        corrections.push(first ^ setup[t * DEPTH]);
+        for level in 1..DEPTH {
+            let next = children(sid, place(direction, t, level), &nodes);
+            wipe(&mut nodes);
+            nodes = next;
+            let left = nodes.iter().step_by(2).fold(0, |a, x| a ^ x);
+            corrections.push(left ^ setup[t * DEPTH + level]);
+        }
+        leaves.extend_from_slice(&nodes);
+        wipe(&mut nodes);
+    }
+    let check_keys = setup[count * DEPTH..count * DEPTH + CHECK].to_vec();
+    (Sender { direction, delta, leaves, check_keys, outputs }, corrections)
+}
+
+/// Puts the leaves of each tree at their positions in the sparse vectors.
+pub fn spread(leaves: &[u128], shifts: &[u8], instance: usize) -> Vec<u128> {
+    let mut out = vec![0u128; 2 * N];
+    for t in 0..TREES {
+        let (start, len) = interval(t);
+        let tree = instance * TREES + t;
+        let d = shifts[tree] as usize;
+        for j in 0..LEAVES {
+            let p = j ^ d;
+            if p < len {
+                out[start + p] = leaves[tree * LEAVES + j];
+            }
+        }
+    }
+    out
+}
+
+impl Sender {
+    /// The answer to the receiver's check, with the receiver's shifts and
+    /// masked error sum. `chi` is the challenge, from the transcript after the
+    /// corrections. `None` if the shifts have the wrong number.
+    pub fn answer(&self, sid: &Sid, chi: u128, shifts: &[u8], masked: u128) -> Option<[u8; 32]> {
+        if shifts.len() != trees(self.outputs) {
+            return None;
+        }
+        Some(answer_with(self, sid, chi, shifts, masked, 0))
+    }
+
+    /// The keys of the COTs.
+    pub fn expand(&self, sid: &Sid, shifts: &[u8]) -> Keys {
+        let mut keys = Vec::with_capacity(instances(self.outputs) * N);
+        for s in 0..instances(self.outputs) {
+            let mut v = spread(&self.leaves, shifts, s);
+            keys.extend(times_code(sid, self.direction, s, &v));
+            wipe(&mut v);
+        }
+        keys.truncate(self.outputs);
+        Keys { keys, lsb: 0 }
+    }
+}
+
+/// The sender's answer with `offset` added to its value, which is how a sender
+/// that guesses the receiver's errors answers.
+pub fn answer_with(sender: &Sender, sid: &Sid, chi: u128, shifts: &[u8], masked: u128, offset: u128) -> [u8; 32] {
+    let power = gf128::mul_power(chi, 2 * N);
+    let mut sum = 0;
+    for s in 0..instances(sender.outputs) {
+        let v = spread(&sender.leaves, shifts, s);
+        sum = gf128::mul(sum, power) ^ combine(chi, &v, None).0;
+    }
+    sum ^= gf128::pack(&sender.check_keys) ^ offset;
+    answer(sid, sender.direction, sum ^ gf128::mul(masked, sender.delta))
+}
+
+/// The receiver: its errors come from the setup COTs' bits.
+pub struct Receiver {
+    direction: u8,
+    /// Each tree's error, as a position in its interval.
+    errors: Vec<usize>,
+    shifts: Vec<u8>,
+    outputs: usize,
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        wipe(&mut self.errors);
+    }
+}
+
+/// The receiver's first message: a shift for each tree. A tree's missing leaf
+/// is the one whose path takes the other side than the setup COT's bit at each
+/// level, which makes it uniform in 0..256. The shift moves it to a uniform
+/// place in the tree's interval.
+pub fn receive_start(direction: u8, setup_bits: &[u8], outputs: usize) -> Receiver {
+    let count = trees(outputs);
+    let mut errors = Vec::with_capacity(count);
+    let mut shifts = Vec::with_capacity(count);
+    for t in 0..count {
+        let mut leaf = 0;
+        for level in 0..DEPTH {
+            leaf = 2 * leaf + (1 - setup_bits[t * DEPTH + level] as usize);
+        }
+        let len = interval(t % TREES).1 as u128;
+        let place = ((u64::from_le_bytes(rng::bytes()) as u128 * len) >> 64) as usize;
+        errors.push(place);
+        shifts.push((leaf ^ place) as u8);
+    }
+    Receiver { direction, errors, shifts, outputs }
+}
+
+/// The receiver's COTs before the check.
+pub struct Received {
+    direction: u8,
+    tags: Vec<u128>,
+    bits: Vec<u8>,
+    outputs: usize,
+}
+
+impl Drop for Received {
+    fn drop(&mut self) {
+        wipe(&mut self.tags);
+        wipe(&mut self.bits);
+    }
+}
+
+/// The leaves of a tree from the corrections. The missing leaf is the sum of the
+/// others, which is the sender's leaf plus `delta`.
+pub fn receive_tree(sid: &Sid, direction: u8, t: usize, corrections: &[u128], tags: &[u128], bits: &[u8]) -> Vec<u128> {
+    let side = mask(bits[0] as u128);
+    let known = corrections[0] ^ tags[0];
+    let mut nodes = vec![known & !side, known & side];
+    let mut path = 1 - bits[0] as usize;
+    for level in 1..DEPTH {
+        let mut next = children(sid, place(direction, t, level), &nodes);
+        let bit = bits[level] as usize;
+        let side = mask(bit as u128);
+        let mut sibling = corrections[level] ^ tags[level];
+        for j in 0..next.len() / 2 {
+            let off = !equal(j, path);
+            next[2 * j] &= off;
+            next[2 * j + 1] &= off;
+            sibling ^= (next[2 * j + 1] & side) | (next[2 * j] & !side);
+        }
+        for j in 0..next.len() / 2 {
+            let here = equal(j, path);
+            next[2 * j + 1] |= sibling & here & side;
+            next[2 * j] |= sibling & here & !side;
+        }
+        path = 2 * path + 1 - bit;
+        wipe(&mut nodes);
+        nodes = next;
+    }
+    let sum = nodes.iter().fold(0, |a, x| a ^ x);
+    for j in 0..LEAVES {
+        nodes[j] |= sum & equal(j, path);
+    }
+    nodes
+}
+
+impl Receiver {
+    pub fn shifts(&self) -> &[u8] {
+        &self.shifts
+    }
+
+    /// The sparse COTs from the sender's corrections, and the masked error sum
+    /// for the check with its expected answer. `setup` has `setup_cots(outputs)`
+    /// COTs. `None` if the corrections have the wrong number.
+    pub fn receive(self, sid: &Sid, chi: u128, setup: &Cots, corrections: &[u128]) -> Option<(Received, u128, [u8; 32])> {
+        let count = trees(self.outputs);
+        if corrections.len() != count * DEPTH {
+            return None;
+        }
+        let mut leaves = Vec::with_capacity(count * LEAVES);
+        for t in 0..count {
+            let r = t * DEPTH..(t + 1) * DEPTH;
+            leaves.extend(receive_tree(sid, self.direction, t, &corrections[r.clone()], &setup.tags[r.clone()], &setup.bits[r]));
+        }
+        let mut tags = Vec::with_capacity(instances(self.outputs) * 2 * N);
+        let mut bits = vec![0u8; instances(self.outputs) * 2 * N];
+        let (mut sum, mut errors) = (0u128, 0u128);
+        let power = gf128::mul_power(chi, 2 * N);
+        for s in 0..instances(self.outputs) {
+            let w = spread(&leaves, &self.shifts, s);
+            let e = &mut bits[s * 2 * N..(s + 1) * 2 * N];
+            for t in 0..TREES {
+                let (start, len) = interval(t);
+                let place = self.errors[s * TREES + t];
+                for p in 0..len {
+                    e[start + p] = (equal(p, place) & 1) as u8;
+                }
+            }
+            let (v, x) = combine(chi, &w, Some(e));
+            sum = gf128::mul(sum, power) ^ v;
+            errors = gf128::mul(errors, power) ^ x;
+            tags.extend(w);
+        }
+        wipe(&mut leaves);
+        let check = &setup.bits[count * DEPTH..count * DEPTH + CHECK];
+        let masked = errors ^ gf128::pack(&check.iter().map(|b| *b as u128).collect::<Vec<u128>>());
+        let expected = answer(sid, self.direction, sum ^ gf128::pack(&setup.tags[count * DEPTH..count * DEPTH + CHECK]));
+        Some((Received { direction: self.direction, tags, bits, outputs: self.outputs }, masked, expected))
+    }
+}
+
+impl Received {
+    /// The bits and tags of the COTs. Call it only after the check passed.
+    pub fn expand(self, sid: &Sid) -> Cots {
+        let mut bits = Vec::with_capacity(instances(self.outputs) * N);
+        let mut tags = Vec::with_capacity(instances(self.outputs) * N);
+        for s in 0..instances(self.outputs) {
+            let e = &self.bits[s * 2 * N..(s + 1) * 2 * N];
+            let (mut e0, mut e1) = (vec![0u64; WORDS], vec![0u64; WORDS]);
+            for i in 0..N {
+                e0[i / 64] |= (e[i] as u64) << (i % 64);
+                e1[i / 64] |= (e[N + i] as u64) << (i % 64);
+            }
+            let u = times_h(&code(sid, self.direction, s), &e1);
+            for i in 0..N {
+                bits.push(((e0[i / 64] ^ u[i / 64]) >> (i % 64) & 1) as u8);
+            }
+            wipe(&mut e0);
+            wipe(&mut e1);
+            tags.extend(times_code(sid, self.direction, s, &self.tags[s * 2 * N..(s + 1) * 2 * N]));
+        }
+        bits.truncate(self.outputs);
+        tags.truncate(self.outputs);
+        Cots { bits, tags, lsb: 0 }
+    }
+}
+
+/// The public `h` of an instance.
+fn code(sid: &Sid, direction: u8, instance: usize) -> Vec<u64> {
+    let mut s = Sponge::shake128();
+    s.absorb(b"aesop/silent-code/v1");
+    for w in sid {
+        s.absorb(&w.to_le_bytes());
+    }
+    s.absorb(&[direction]);
+    s.absorb(&(instance as u64).to_le_bytes());
+    let mut bytes = vec![0u8; 8 * WORDS];
+    s.squeeze(&mut bytes);
+    let mut h: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    clear_top(&mut h);
+    h
+}
+
+fn clear_top(a: &mut [u64]) {
+    a[N / 64] &= (1 << (N % 64)) - 1;
+    for w in a[N / 64 + 1..].iter_mut() {
+        *w = 0;
+    }
+}
+
+/// `v0 + h v1` for 2 N values of 128 bits, one bit position at a time.
+fn times_code(sid: &Sid, direction: u8, instance: usize, v: &[u128]) -> Vec<u128> {
+    let h = code(sid, direction, instance);
+    let mut planes = transpose_in(&v[N..2 * N]);
+    for p in planes.iter_mut() {
+        let product = times_h(&h, p);
+        wipe(p);
+        *p = product;
+    }
+    let mut out = transpose_out(&planes);
+    for p in planes.iter_mut() {
+        wipe(p);
+    }
+    for i in 0..N {
+        out[i] ^= v[i];
+    }
+    out
+}
+
+/// 128 polynomials from N values: bit `j` of value `i` is coefficient `i` of
+/// polynomial `j`.
+fn transpose_in(v: &[u128]) -> Vec<Vec<u64>> {
+    let mut planes = vec![vec![0u64; WORDS]; 128];
+    for b in 0..WORDS / 2 {
+        let mut m = [0u128; 128];
+        for i in 0..128 {
+            m[i] = if 128 * b + i < v.len() { v[128 * b + i] } else { 0 };
+        }
+        transpose128(&mut m);
+        for j in 0..128 {
+            planes[j][2 * b] = m[j] as u64;
+            planes[j][2 * b + 1] = (m[j] >> 64) as u64;
+        }
+        wipe(&mut m);
+    }
+    planes
+}
+
+fn transpose_out(planes: &[Vec<u64>]) -> Vec<u128> {
+    let mut out = Vec::with_capacity(WORDS * 64);
+    for b in 0..WORDS / 2 {
+        let mut m: [u128; 128] = core::array::from_fn(|j| planes[j][2 * b] as u128 | (planes[j][2 * b + 1] as u128) << 64);
+        transpose128(&mut m);
+        out.extend_from_slice(&m);
+        wipe(&mut m);
+    }
+    out.truncate(N);
+    out
+}
+
+/// Transposes a 128 by 128 bit matrix whose rows are the elements.
+pub fn transpose128(m: &mut [u128; 128]) {
+    let mut width = 64;
+    let mut low = u64::MAX as u128;
+    while width > 0 {
+        let mut i = 0;
+        while i < 128 {
+            for j in i..i + width {
+                let t = ((m[j] >> width) ^ m[j + width]) & low;
+                m[j + width] ^= t;
+                m[j] ^= t << width;
+            }
+            i += 2 * width;
+        }
+        width /= 2;
+        low ^= low << width;
+    }
+}
+
+/// `h a mod X^N - 1`.
+pub fn times_h(h: &[u64], a: &[u64]) -> Vec<u64> {
+    let mut product = vec![0u64; 2 * WORDS];
+    let mut scratch = vec![0u64; 16 * WORDS];
+    karatsuba(h, a, &mut product, &mut scratch);
+    // Coefficient N + i goes to i.
+    let mut out = product[..WORDS].to_vec();
+    let (q, r) = (N / 64, N % 64);
+    for i in 0..WORDS {
+        let lo = product.get(q + i).copied().unwrap_or(0) >> r;
+        let hi = if r == 0 { 0 } else { product.get(q + i + 1).copied().unwrap_or(0) << (64 - r) };
+        out[i] ^= lo | hi;
+    }
+    clear_top(&mut out);
+    wipe(&mut product);
+    wipe(&mut scratch);
+    out
+}
+
+/// Adds the product of `a` and `b`, of equal length `n`, to `out`. `scratch`
+/// needs `16 n` words.
+fn karatsuba(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+    let n = a.len();
+    if n <= 16 {
+        for i in 0..n {
+            for j in 0..n {
+                let p = gf128::clmul64(a[i], b[j]);
+                out[i + j] ^= p as u64;
+                out[i + j + 1] ^= (p >> 64) as u64;
+            }
+        }
+        return;
+    }
+    let h = n / 2;
+    let m = n - h;
+    let (a0, rest) = scratch.split_at_mut(m);
+    let (b0, rest) = rest.split_at_mut(m);
+    let (sa, rest) = rest.split_at_mut(m);
+    let (sb, rest) = rest.split_at_mut(m);
+    let (z0, rest) = rest.split_at_mut(2 * m);
+    let (z1, rest) = rest.split_at_mut(2 * m);
+    let (z2, rest) = rest.split_at_mut(2 * m);
+    a0.fill(0);
+    b0.fill(0);
+    a0[..h].copy_from_slice(&a[..h]);
+    b0[..h].copy_from_slice(&b[..h]);
+    for i in 0..m {
+        sa[i] = a0[i] ^ a[h + i];
+        sb[i] = b0[i] ^ b[h + i];
+    }
+    z0.fill(0);
+    z1.fill(0);
+    z2.fill(0);
+    karatsuba(a0, b0, z0, rest);
+    karatsuba(&a[h..], &b[h..], z2, rest);
+    karatsuba(sa, sb, z1, rest);
+    for i in 0..2 * m {
+        let mid = z1[i] ^ z0[i] ^ z2[i];
+        if i < 2 * h {
+            out[i] ^= z0[i];
+        }
+        out[2 * h + i] ^= z2[i];
+        out[h + i] ^= mid;
+    }
+}

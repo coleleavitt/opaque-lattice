@@ -24,7 +24,7 @@ indexes panic instead of needing proofs. Any file can opt out with
 The proved build gets a verdict for the whole crate. For Rust-dialect code, that means Rattle proved
 there is no undefined behaviour (memory safety, no out-of-bounds access, no
 overflow UB). A dialect program can still panic, and no functional property
-is proved. The functional claims rest on the 554 tests.
+is proved. The functional claims rest on the 572 tests.
 
 This started as a Rust crate. That crate's OPRF was not oblivious: it sent
 `SHA512(password)`. Its login also accepted anyone without a password
@@ -156,7 +156,7 @@ secure two-message base OT from K-PKE. **Secure against a malicious client
 and a malicious server**, from AES, SHA-3/SHA-256 and ML-KEM's lattice
 problem only.
 
-- 774,049 bytes in 12 messages, client first (the paper: 774.7 KB). Messages
+- 774,058 bytes in 12 messages, client first (the paper: 774.7 KB). Messages
   1–8 do not depend on the input; after them 2,740 bytes and a few
   milliseconds remain. About 200 ms for both parties here.
 - The predicate-garbling attack now fails: a tampered garbled row is
@@ -170,6 +170,18 @@ problem only.
 - This is an independent implementation of their protocol, with SHAKE in
   place of fixed-key AES as the random oracle; the 12-message schedule is
   ours and has no proof.
+- **AESOP-light** (`Params::LIGHT`, Appendix C): Ascon-PRFShort in 3,584 AND
+  gates, and most COTs from silent OT on HQC's quasi-cyclic code
+  (`aesop_silent`). 659,932 bytes in 14 messages (the paper: 634.7 KB), about
+  400 ms here. The paper describes its silent OT in one paragraph; the
+  Half-Tree trees, the Ferret-style check against a cheating sender, 75
+  regular errors in each half, and the two extra messages are ours.
+  It assumes more than NIST's standards: Ascon-PRFShort as a PRF (its
+  permutation is in SP 800-232, the PRF is not), regular-noise decoding for
+  HQC's quasi-cyclic code at n = 17,669, and, from our sender check, that
+  this still holds when a cheating sender learns one yes/no fact about the
+  error positions (the leakage model of Ferret and Wolverine). The base OT
+  is still ML-KEM's lattice problem. The protocol suites use full AESOP.
 
 ### The cascade OPRF (`cascade`), experimental
 

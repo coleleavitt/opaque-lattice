@@ -55,9 +55,9 @@ use crate::wire::{Reader, Writer, tag};
 use crate::zeroize::{SecretVec, wipe};
 use crate::{hkdf, rng, sha512};
 
-const BASE_OTS: usize = cot::TREES * cot::DEPTH / 2;
+pub(crate) const BASE_OTS: usize = cot::TREES * cot::DEPTH / 2;
 /// The client's COTs that carry the trees for its own delta.
-const REVERSE: usize = cot::TREES * cot::DEPTH;
+pub(crate) const REVERSE: usize = cot::TREES * cot::DEPTH;
 
 /// The random bytes that hide the key in its commitment.
 const BLIND_LEN: usize = 16;
@@ -74,7 +74,7 @@ fn committed_bits(params: &Params, verifiable: bool) -> usize {
 }
 
 /// How many bits the server commits to in its proof.
-fn witness(params: &Params, verifiable: bool) -> usize {
+pub(crate) fn witness(params: &Params, verifiable: bool) -> usize {
     committed_bits(params, verifiable) + params.cipher.schedule_ands() + if verifiable { SHA256_ANDS } else { 0 }
 }
 
@@ -111,6 +111,7 @@ pub fn derive_key_for(cipher: Cipher, oprf_seed: &[u8; 64], credential_id: &[u8]
     let salt: &[u8] = match cipher {
         Cipher::Aes128 => b"opaque-lattice/aesop/key/v1",
         Cipher::Aes256 => b"opaque-lattice/aesop/aes-256-key/v1",
+        Cipher::AsconPrfShort => b"opaque-lattice/aesop/ascon-prf-short-key/v1",
     };
     let prk = hkdf::extract(salt, oprf_seed);
     Key { cipher, bytes: hkdf::expand(&prk, credential_id, cipher.key_len() + BLIND_LEN) }
@@ -189,13 +190,13 @@ impl Transcript {
         sha3(b"aesop/partial/v1", &[&self.0, part])
     }
 
-    fn field(&self, label: &[u8], part: &[u8]) -> u128 {
+    pub(crate) fn field(&self, label: &[u8], part: &[u8]) -> u128 {
         u128::from_le_bytes(sha3(label, &[&self.0, part])[..16].try_into().unwrap())
     }
 }
 
 /// The session id for all hashes, and the one for the base OT.
-fn session(m1: &Msg1, server: &[u8; 32]) -> (Sid, [u8; 16]) {
+pub(crate) fn session(m1: &Msg1, server: &[u8; 32]) -> (Sid, [u8; 16]) {
     let h = sha3(b"aesop/session/v1", &[&m1.to_bytes(), server]);
     let o = sha3(b"aesop/base-ot-session/v1", &[&h]);
     (core::array::from_fn(|i| u64::from_le_bytes(h[8 * i..8 * i + 8].try_into().unwrap())), o[..16].try_into().unwrap())
@@ -205,7 +206,7 @@ fn read_opening(r: &mut Reader, bits: usize) -> Option<Opening> {
     Some(Opening { bits: r.take(bits / 8)?.to_vec(), digest: r.array()? })
 }
 
-fn read_u128(r: &mut Reader) -> Option<u128> {
+pub(crate) fn read_u128(r: &mut Reader) -> Option<u128> {
     Some(u128::from_le_bytes(r.array()?))
 }
 
@@ -301,6 +302,7 @@ fn encode_params(params: &Params) -> [u8; 9] {
     out[0] = match params.cipher {
         Cipher::Aes128 => 0,
         Cipher::Aes256 => 1,
+        Cipher::AsconPrfShort => 2,
     };
     out[1..5].copy_from_slice(&(params.count as u32).to_be_bytes());
     out[5..].copy_from_slice(&(params.statistical as u32).to_be_bytes());
@@ -356,7 +358,7 @@ fn write_msg3_start(w: &mut Writer, ot: &ot4::Reply, check: &TreeCheck) {
     check.write(w);
 }
 
-fn bind_msg3(t: &Transcript, ot: &ot4::Reply, check: &TreeCheck) -> [u8; 32] {
+pub(crate) fn bind_msg3(t: &Transcript, ot: &ot4::Reply, check: &TreeCheck) -> [u8; 32] {
     let mut w = Writer::new(tag::AESOP_MSG3);
     write_msg3_start(&mut w, ot, check);
     t.with(&w.out)
@@ -397,7 +399,7 @@ fn write_msg4_start(w: &mut Writer, delta_lsb: u128, reverse: &[[u128; 2]], chec
     check.write(w);
 }
 
-fn bind_msg4(t: &Transcript, delta_lsb: u128, reverse: &[[u128; 2]], check: &TreeCheck) -> [u8; 32] {
+pub(crate) fn bind_msg4(t: &Transcript, delta_lsb: u128, reverse: &[[u128; 2]], check: &TreeCheck) -> [u8; 32] {
     let mut w = Writer::new(tag::AESOP_MSG4);
     write_msg4_start(&mut w, delta_lsb, reverse, check);
     t.with(&w.out)
@@ -654,7 +656,7 @@ fn equality_commitment(sid: &Sid, value: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32
     sha3(b"aesop/equality-commitment/v1", &[&sid[0].to_le_bytes(), value, nonce])
 }
 
-fn coin_commitment(sid: &Sid, coin: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn coin_commitment(sid: &Sid, coin: &[u8; 32]) -> [u8; 32] {
     sha3(b"aesop/coin-commitment/v1", &[&sid[0].to_le_bytes(), coin])
 }
 
@@ -672,39 +674,39 @@ fn labels_for(zeros: &[u128], values: &[u8], delta: u128) -> Vec<u128> {
 
 /// The server's state after each of its messages. A failed step consumes it.
 pub struct Server1 {
-    key: Key,
-    params: Params,
-    verifiable: bool,
+    pub(crate) key: Key,
+    pub(crate) params: Params,
+    pub(crate) verifiable: bool,
     pub transcript: Transcript,
-    party: Party,
-    ot: ot4::ReceiverState,
+    pub(crate) party: Party,
+    pub(crate) ot: ot4::ReceiverState,
 }
 
 pub struct Server2 {
-    key: Key,
-    params: Params,
-    verifiable: bool,
+    pub(crate) key: Key,
+    pub(crate) params: Params,
+    pub(crate) verifiable: bool,
     pub transcript: Transcript,
-    party: Party,
-    trees: Trees,
-    prep: Prep,
+    pub(crate) party: Party,
+    pub(crate) trees: Trees,
+    pub(crate) prep: Prep,
     /// Bits and tags for the proof.
-    proof_bits: Vec<u8>,
-    proof_tags: Vec<u128>,
+    pub(crate) proof_bits: Vec<u8>,
+    pub(crate) proof_tags: Vec<u128>,
     pub coin: [u8; 32],
 }
 
 pub struct Server3 {
-    key: Key,
-    params: Params,
-    verifiable: bool,
+    pub(crate) key: Key,
+    pub(crate) params: Params,
+    pub(crate) verifiable: bool,
     pub transcript: Transcript,
-    party: Party,
-    buckets: Buckets,
-    proof_bits: Vec<u8>,
-    proof_tags: Vec<u128>,
-    equality: [u8; 32],
-    nonce: [u8; 32],
+    pub(crate) party: Party,
+    pub(crate) buckets: Buckets,
+    pub(crate) proof_bits: Vec<u8>,
+    pub(crate) proof_tags: Vec<u128>,
+    pub(crate) equality: [u8; 32],
+    pub(crate) nonce: [u8; 32],
 }
 
 pub struct Server4 {
@@ -723,8 +725,8 @@ pub struct Server5 {
 
 /// The client's state after each of its messages.
 pub struct Client1 {
-    msg: Msg1,
-    commitment: Option<[u8; 32]>,
+    pub(crate) msg: Msg1,
+    pub(crate) commitment: Option<[u8; 32]>,
     pub transcript: Transcript,
 }
 
@@ -737,15 +739,15 @@ pub struct Client2 {
 }
 
 pub struct Client3 {
-    commitment: Option<[u8; 32]>,
+    pub(crate) commitment: Option<[u8; 32]>,
     pub transcript: Transcript,
-    party: Party,
-    prep: Prep,
-    product_bits: Vec<u8>,
+    pub(crate) party: Party,
+    pub(crate) prep: Prep,
+    pub(crate) product_bits: Vec<u8>,
     /// Keys for the server's proof.
-    proof_keys: Vec<u128>,
-    server_coin: [u8; 32],
-    coin: [u8; 32],
+    pub(crate) proof_keys: Vec<u128>,
+    pub(crate) server_coin: [u8; 32],
+    pub(crate) coin: [u8; 32],
 }
 
 pub struct Client4 {
@@ -907,18 +909,25 @@ pub fn client_rows(state: Client2, m4: &Msg4) -> Option<(Client3, Msg5)> {
 
 /// Message 6. `None` if a check fails.
 pub fn server_products(state: Server2, m5: &Msg5) -> Option<(Server3, Msg6)> {
-    let Server2 { key, params, verifiable, mut transcript, party, trees, mut prep, proof_bits, proof_tags, coin } = state;
-    if m5.even_sum != trees.even_sum(&party.sid) {
+    if m5.even_sum != state.trees.even_sum(&state.party.sid) {
         return None;
     }
-    transcript.add(&m5.to_bytes());
-    let product_bits = prep.product_bits(&m5.rows);
-    let equality = prep.products(&product_bits, &m5.product_bits);
+    let mut state = state;
+    state.transcript.add(&m5.to_bytes());
+    Some(products_with(state, &m5.rows, &m5.product_bits, &m5.coin))
+}
+
+/// Message 6 from the client's rows, product bits and coin, which `aesop_light`
+/// gets in two messages.
+pub(crate) fn products_with(state: Server2, rows: &[u8], client_bits: &[u8], client_coin: &[u8; 32]) -> (Server3, Msg6) {
+    let Server2 { key, params, verifiable, mut transcript, party, mut prep, proof_bits, proof_tags, coin, .. } = state;
+    let product_bits = prep.product_bits(rows);
+    let equality = prep.products(&product_bits, client_bits);
     let nonce = rng::bytes();
     let msg = Msg6 { product_bits, coin, equality_commitment: equality_commitment(&party.sid, &equality, &nonce) };
     transcript.add(&msg.to_bytes());
-    let buckets = prep.bucket(&joint_coin(&coin, &m5.coin));
-    Some((Server3 { key, params, verifiable, transcript, party, buckets, proof_bits, proof_tags, equality, nonce }, msg))
+    let buckets = prep.bucket(&joint_coin(&coin, client_coin));
+    (Server3 { key, params, verifiable, transcript, party, buckets, proof_bits, proof_tags, equality, nonce }, msg)
 }
 
 /// Message 7. `None` if a check fails.
@@ -1134,6 +1143,9 @@ pub fn exchange(
     commitment: Option<[u8; 32]>,
     wire: &mut dyn FnMut(usize, &mut Vec<u8>),
 ) -> Option<Vec<[u8; 64]>> {
+    if params.silent() {
+        return crate::aesop_light::exchange(params, key, xs, commitment, wire);
+    }
     let verifiable = commitment.is_some();
     let p = &params;
     let mut n = 0;

@@ -4,7 +4,7 @@
 /// The product of two binary polynomials. Integer multiplication gives it if
 /// each factor only has every fourth bit set: the sums of up to 15 ones then
 /// stay inside their four bits.
-fn clmul64(a: u64, b: u64) -> u128 {
+pub fn clmul64(a: u64, b: u64) -> u128 {
     const M: u64 = 0x1111_1111_1111_1111;
     const W: u128 = 0x1111_1111_1111_1111_1111_1111_1111_1111;
     let low = a & (u64::MAX >> 4);
@@ -41,6 +41,19 @@ fn reduce(low: u128, high: u128) -> u128 {
 pub fn mul(a: u128, b: u128) -> u128 {
     let (low, high) = wide(a, b);
     reduce(low, high)
+}
+
+/// `a^e`, for a public `e`.
+pub fn mul_power(a: u128, e: usize) -> u128 {
+    let (mut result, mut square, mut e) = (1u128, a, e);
+    while e > 0 {
+        if e & 1 == 1 {
+            result = mul(result, square);
+        }
+        square = mul(square, square);
+        e >>= 1;
+    }
+    result
 }
 
 /// The sum of `a[i] * b[i]`.

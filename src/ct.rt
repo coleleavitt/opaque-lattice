@@ -14,7 +14,7 @@
 //! resolution of 1 ns, as Rattle has no vDSO call and no `rdtsc`. Short targets run many
 //! times in each sample.
 
-use crate::{aesop, aesop_cot, aesop_ot, gf128};
+use crate::{aesop, aesop_cot, aesop_ot, aesop_silent, gf128};
 use crate::{aes, argon2, fp25519, gc, ggm, hkdf, hmac, legendre_oprf as lo, mldsa, mlkem, ot, rng, softspoken};
 use mlkem::{CT_LEN, DK_LEN};
 use crate::dh_oprf;
@@ -594,6 +594,26 @@ fn aesop_oprf(h: &mut Harness) {
                 let mut trees = aesop_cot::Trees::puncture(&sid, 0, d, &aesop_cot::sums_from_base(&got), &check).unwrap();
                 trees.extend_check(&sid, &[0; 32], d, 128, &msg).unwrap()
             },
+        );
+    }
+
+    if h.wants("aesop/silent receive: fixed vs random bits") {
+        let sid = [1, 2, 3, 4];
+        let n = aesop_silent::setup_cots(1);
+        let delta = as_delta(&delta);
+        h.measure(
+            "aesop/silent receive: fixed vs random bits",
+            Expect::Constant,
+            300,
+            |c, _| {
+                let bits: Vec<u8> = (0..n).map(|i| if c == 0 { (i % 2) as u8 } else { rng::bytes::<1>()[0] & 1 }).collect();
+                let keys: Vec<u128> = (0..n).map(|_| u128::from_le_bytes(rng::bytes())).collect();
+                let tags = bits.iter().zip(&keys).map(|(b, k)| k ^ delta & aesop_cot::mask(*b as u128)).collect();
+                let receiver = aesop_silent::receive_start(0, &bits, 1);
+                let (_, corrections) = aesop_silent::send(&sid, 0, delta, &keys, 1);
+                (receiver, aesop_cot::Cots { bits, tags, lsb: 0 }, corrections)
+            },
+            |(receiver, setup, corrections)| receiver.receive(&sid, 5, &setup, &corrections).map(|r| r.1),
         );
     }
 

@@ -44,6 +44,7 @@ pub mod domain {
     pub const OT_MASK: u64 = 0x05_706f_7365_61;
     pub const LEAKY_AND: u64 = 0x06_706f_7365_61;
     pub const GARBLE: u64 = 0x07_706f_7365_61;
+    pub const SILENT_TREE: u64 = 0x08_706f_7365_61;
 }
 
 /// The session id as hash input words.

@@ -1,0 +1,53 @@
+//! Ascon-PRFShort (Dobraunig, Eichlseder, Mendel and Schläffer, "Ascon MAC,
+//! PRF, and short-input PRF", CT-RSA 2024), as in the reference code of
+//! <https://github.com/ascon/ascon-c>, version 1.3. AESOP-light's PRF.
+
+const IV: u64 = 7 | 12 << 16 | 128 << 24;
+
+/// The round constants of the 12 rounds.
+pub const RC: [u64; 12] = [0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b];
+
+/// The rotations of the linear layer, two for each word.
+pub const ROT: [[u32; 2]; 5] = [[19, 28], [61, 39], [1, 6], [10, 17], [7, 41]];
+
+/// The first word of the state for a message of `len` bytes.
+pub fn first_word(len: usize) -> u64 {
+    IV | (8 * len as u64) << 48
+}
+
+pub fn permute(s: &mut [u64; 5]) {
+    for c in RC {
+        s[2] ^= c;
+        s[0] ^= s[4];
+        s[4] ^= s[3];
+        s[2] ^= s[1];
+        let t: [u64; 5] = core::array::from_fn(|i| s[i] ^ (!s[(i + 1) % 5] & s[(i + 2) % 5]));
+        *s = t;
+        s[1] ^= s[0];
+        s[0] ^= s[4];
+        s[3] ^= s[2];
+        s[2] = !s[2];
+        for i in 0..5 {
+            s[i] ^= s[i].rotate_right(ROT[i][0]) ^ s[i].rotate_right(ROT[i][1]);
+        }
+    }
+}
+
+fn load(bytes: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    b[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(b)
+}
+
+/// The tag for a message of at most 16 bytes.
+pub fn prf_short(key: &[u8; 16], m: &[u8]) -> [u8; 16] {
+    let (k0, k1) = (load(&key[..8]), load(&key[8..]));
+    let split = m.len().min(8);
+    let mut s = [first_word(m.len()), k0, k1, load(&m[..split]), load(&m[split..])];
+    permute(&mut s);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&(s[3] ^ k0).to_le_bytes());
+    out[8..].copy_from_slice(&(s[4] ^ k1).to_le_bytes());
+    crate::zeroize::wipe(&mut s);
+    out
+}

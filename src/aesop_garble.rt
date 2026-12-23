@@ -43,7 +43,7 @@ impl<'a> Circuit for Garbler<'a> {
     fn not(&mut self, a: u128) -> u128 { a ^ self.m.party.delta }
     fn and(&mut self, a: u128, b: u128) -> u128 {
         let i = self.next as u64;
-        let j = slot(self.next);
+        let j = slot(self.m.params.cipher, self.next);
         self.next += 1;
         let delta = self.m.party.delta;
         let sid = &self.m.party.sid;
@@ -93,7 +93,7 @@ impl<'a> Circuit for Evaluator<'a> {
     fn and(&mut self, a: Active, b: Active) -> Active {
         let n = self.gates.len();
         let i = n as u64;
-        let j = slot(n);
+        let j = slot(self.m.params.cipher, n);
         let row = &self.tables.rows[n];
         let label = label_hash(&self.m.party.sid, a.label, 2 * i)
             ^ label_hash(&self.m.party.sid, b.label, 2 * i + 1)
@@ -152,7 +152,7 @@ pub fn check_sum(m: &Material, trace: &Trace, chi: u128) -> u128 {
     let delta = m.party.delta;
     let mut sum = 0;
     for (i, [a, b, c]) in trace.gates.iter().enumerate() {
-        let j = slot(i);
+        let j = slot(m.params.cipher, i);
         let t = delta & mask((a & b ^ c) as u128)
             ^ times_both(&m.right[j], delta) & mask(*a as u128)
             ^ times_both(&m.left[j], delta) & mask(*b as u128)

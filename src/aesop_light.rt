@@ -1,0 +1,451 @@
+//! AESOP-light (Appendix C of eprint 2026/3223): Ascon-PRFShort as the PRF, and
+//! most COTs from `aesop_silent` instead of SoftSpokenOT. The base OT, the
+//! preprocessing and the online phase are those of `aesop`.
+//!
+//! Each party needs its silent COTs before its leaky AND rows, and the sender's
+//! corrections need the setup COTs. That takes two messages more than AESOP:
+//!
+//! | # | from | content |
+//! |---|---|---|
+//! | 1, 2 | | as in `aesop` |
+//! | 3 | client | base OT reply, setup COTs under the server's delta, the client's shifts |
+//! | 4 | server | trees for the client's delta, setup COTs under it, the server's shifts, corrections for the client's COTs, commitment to a coin |
+//! | 5 | client | corrections for the server's COTs, its check of the server's, leaky AND rows |
+//! | 6 | server | answer to that check, its check of the client's, leaky AND rows |
+//! | 7 | client | answer to that check, product bits, its coin |
+//! | 8 to 14 | | `aesop`'s messages 6 to 12 |
+//!
+//! The client's rows (message 5) come before the server's answer to its check
+//! (message 6). A server whose corrections were wrong can make the equality
+//! check fail or pass depending on the client's error positions; that is the
+//! same predicate on them that the check itself leaks, and nothing depends on
+//! the client's input before message 11.
+
+use crate::aesop::{self, Client1, Client3, Key, Msg1, Msg2, Msg6, Msg7, Msg8, Msg9, Msg10, Msg11, Msg12, Server1, Server2, Server3, Transcript};
+use crate::aesop_cot::{self as cot, Cots, Extension, Keys, TreeCheck, Trees};
+use crate::aesop_ot as ot4;
+use crate::aesop_prep::{self as prep, Params, Party, Prep};
+use crate::aesop_silent::{self as silent, Received, Receiver, Sender};
+use crate::aesop_zk::MASK_COTS;
+use crate::wire::{Reader, Writer, tag};
+use crate::zeroize::wipe;
+use crate::rng;
+
+pub const MESSAGES: usize = 14;
+
+/// The client's COTs, under the server's delta: `aesop::REVERSE` for the
+/// server's trees, then the silent setup.
+fn client_outputs(params: &Params) -> usize {
+    params.shares()
+}
+
+/// The server's COTs, under the client's delta: shares, then the proof's.
+fn server_outputs(params: &Params, verifiable: bool) -> usize {
+    params.shares() + aesop::witness(params, verifiable) + MASK_COTS
+}
+
+fn client_setup(params: &Params) -> usize {
+    (aesop::REVERSE + silent::setup_cots(client_outputs(params))).next_multiple_of(128)
+}
+
+fn server_setup(params: &Params, verifiable: bool) -> usize {
+    silent::setup_cots(server_outputs(params, verifiable)).next_multiple_of(128)
+}
+
+fn chi(t: &Transcript) -> u128 {
+    t.field(b"aesop/silent-challenge/v1", &[])
+}
+
+fn write_u128s(w: &mut Writer, v: &[u128]) {
+    for x in v {
+        w.bytes(&x.to_le_bytes());
+    }
+}
+
+fn read_u128s(r: &mut Reader, n: usize) -> Option<Vec<u128>> {
+    (0..n).map(|_| aesop::read_u128(r)).collect()
+}
+
+pub struct Light3 {
+    pub ot: ot4::Reply,
+    pub check: TreeCheck,
+    pub cots: Extension,
+    pub reverse: u128,
+    pub shifts: Vec<u8>,
+}
+
+pub struct Light4 {
+    pub delta_lsb: u128,
+    pub reverse: Vec<[u128; 2]>,
+    pub check: TreeCheck,
+    pub cots: Extension,
+    pub shifts: Vec<u8>,
+    pub corrections: Vec<u128>,
+    pub coin_commitment: [u8; 32],
+}
+
+pub struct Light5 {
+    pub even_sum: u128,
+    pub corrections: Vec<u128>,
+    pub masked: u128,
+    pub rows: Vec<u8>,
+}
+
+pub struct Light6 {
+    pub answer: [u8; 32],
+    pub masked: u128,
+    pub rows: Vec<u8>,
+}
+
+pub struct Light7 {
+    pub answer: [u8; 32],
+    pub product_bits: Vec<u8>,
+    pub coin: [u8; 32],
+}
+
+impl Light3 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_LIGHT3);
+        self.ot.write(&mut w);
+        self.check.write(&mut w);
+        self.cots.write(&mut w);
+        w.bytes(&self.reverse.to_le_bytes()).bytes(&self.shifts);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8], params: &Params) -> Option<Light3> {
+        let mut r = Reader::new(b, tag::AESOP_LIGHT3)?;
+        let m = Light3 {
+            ot: ot4::Reply::read(&mut r, aesop::BASE_OTS)?,
+            check: TreeCheck::read(&mut r)?,
+            cots: Extension::read(&mut r, client_setup(params))?,
+            reverse: aesop::read_u128(&mut r)?,
+            shifts: r.take(silent::trees(client_outputs(params)))?.to_vec(),
+        };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Light4 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_LIGHT4);
+        w.bytes(&self.delta_lsb.to_le_bytes());
+        for p in &self.reverse {
+            write_u128s(&mut w, p);
+        }
+        self.check.write(&mut w);
+        self.cots.write(&mut w);
+        w.bytes(&self.shifts);
+        write_u128s(&mut w, &self.corrections);
+        w.bytes(&self.coin_commitment);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8], params: &Params, verifiable: bool) -> Option<Light4> {
+        let mut r = Reader::new(b, tag::AESOP_LIGHT4)?;
+        let delta_lsb = aesop::read_u128(&mut r)?;
+        let mut reverse = Vec::with_capacity(aesop::REVERSE);
+        for _ in 0..aesop::REVERSE {
+            reverse.push([aesop::read_u128(&mut r)?, aesop::read_u128(&mut r)?]);
+        }
+        let m = Light4 {
+            delta_lsb,
+            reverse,
+            check: TreeCheck::read(&mut r)?,
+            cots: Extension::read(&mut r, server_setup(params, verifiable))?,
+            shifts: r.take(silent::trees(server_outputs(params, verifiable)))?.to_vec(),
+            corrections: read_u128s(&mut r, silent::trees(client_outputs(params)) * silent::DEPTH)?,
+            coin_commitment: r.array()?,
+        };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Light5 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::AESOP_LIGHT5);
+        w.bytes(&self.even_sum.to_le_bytes());
+        write_u128s(&mut w, &self.corrections);
+        w.bytes(&self.masked.to_le_bytes()).bytes(&self.rows);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8], params: &Params, verifiable: bool) -> Option<Light5> {
+        let mut r = Reader::new(b, tag::AESOP_LIGHT5)?;
+        let m = Light5 {
+            even_sum: aesop::read_u128(&mut r)?,
+            corrections: read_u128s(&mut r, silent::trees(server_outputs(params, verifiable)) * silent::DEPTH)?,
+            masked: aesop::read_u128(&mut r)?,
+            rows: r.take(params.rows_len())?.to_vec(),
+        };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Light6 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::AESOP_LIGHT6).bytes(&self.answer).bytes(&self.masked.to_le_bytes()).bytes(&self.rows).finish()
+    }
+
+    pub fn from_bytes(b: &[u8], params: &Params) -> Option<Light6> {
+        let mut r = Reader::new(b, tag::AESOP_LIGHT6)?;
+        let m = Light6 { answer: r.array()?, masked: aesop::read_u128(&mut r)?, rows: r.take(params.rows_len())?.to_vec() };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Light7 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::AESOP_LIGHT7).bytes(&self.answer).bytes(&self.product_bits).bytes(&self.coin).finish()
+    }
+
+    pub fn from_bytes(b: &[u8], params: &Params) -> Option<Light7> {
+        let mut r = Reader::new(b, tag::AESOP_LIGHT7)?;
+        let m = Light7 { answer: r.array()?, product_bits: r.take(params.product_bits_len())?.to_vec(), coin: r.array()? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+pub struct LightClient2 {
+    params: Params,
+    commitment: Option<[u8; 32]>,
+    pub transcript: Transcript,
+    party: Party,
+    setup: Cots,
+    receiver: Receiver,
+}
+
+pub struct LightServer2 {
+    key: Key,
+    params: Params,
+    verifiable: bool,
+    pub transcript: Transcript,
+    party: Party,
+    trees: Trees,
+    sender: Sender,
+    client_shifts: Vec<u8>,
+    chi: u128,
+    setup: Cots,
+    receiver: Receiver,
+    coin: [u8; 32],
+}
+
+pub struct LightClient3 {
+    params: Params,
+    commitment: Option<[u8; 32]>,
+    pub transcript: Transcript,
+    party: Party,
+    expected: [u8; 32],
+    sender: Sender,
+    server_shifts: Vec<u8>,
+    chi: u128,
+    prep: Prep,
+    keys: Keys,
+    server_coin: [u8; 32],
+}
+
+pub struct LightServer3 {
+    pub transcript: Transcript,
+    expected: [u8; 32],
+    client_rows: Vec<u8>,
+    state: Server2,
+}
+
+/// Message 3. `None` if message 2 is malformed.
+pub fn client_trees(state: Client1, m2: &Msg2) -> Option<(LightClient2, Light3)> {
+    let Client1 { msg: m1, commitment, mut transcript } = state;
+    let params = m1.params;
+    transcript.add(&m2.to_bytes());
+    let (sid, ot_sid) = aesop::session(&m1, &m2.nonce);
+    let party = Party { index: 1, delta: u128::from_le_bytes(rng::bytes()) | 1, sid };
+    let (mut trees, sums, check) = Trees::generate(&sid, 0);
+    let mut tables = cot::base_tables(&sums);
+    let ot = ot4::sender_reply(&ot_sid, &m2.ot, &tables)?;
+    for t in tables.iter_mut().flatten() {
+        wipe(t);
+    }
+    let (setup, extension) = trees.extend(&sid, &aesop::bind_msg3(&transcript, &ot, &check), client_setup(&params));
+    let receiver = silent::receive_start(0, &setup.bits[aesop::REVERSE..], client_outputs(&params));
+    let msg = Light3 { ot, check, cots: extension, reverse: cot::reverse_choices(party.delta, &setup), shifts: receiver.shifts().to_vec() };
+    transcript.add(&msg.to_bytes());
+    Some((LightClient2 { params, commitment, transcript, party, setup, receiver }, msg))
+}
+
+/// Message 4. `None` if a check fails.
+pub fn server_trees(state: Server1, m3: &Light3) -> Option<(LightServer2, Light4)> {
+    let Server1 { key, params, verifiable, mut transcript, party, ot } = state;
+    let Party { delta, sid, .. } = party;
+    let received = cot::sums_from_base(&ot4::receiver_finish(ot, &m3.ot)?);
+    let mut punctured = Trees::puncture(&sid, 0, delta, &received, &m3.check)?;
+    let bind = aesop::bind_msg3(&transcript, &m3.ot, &m3.check);
+    let keys = punctured.extend_check(&sid, &bind, delta, client_setup(&params), &m3.cots)?;
+    transcript.add(&m3.to_bytes());
+    let (sender, corrections) = silent::send(&sid, 0, delta, &keys.keys[aesop::REVERSE..], client_outputs(&params));
+
+    let (mut trees, sums, check) = Trees::generate(&sid, 1);
+    let reverse = cot::reverse_send(&sid, &sums, &keys, delta, m3.reverse);
+    let bind = aesop::bind_msg4(&transcript, keys.lsb, &reverse, &check);
+    let (setup, extension) = trees.extend(&sid, &bind, server_setup(&params, verifiable));
+    let receiver = silent::receive_start(1, &setup.bits, server_outputs(&params, verifiable));
+    let coin = rng::bytes();
+    let msg = Light4 {
+        delta_lsb: keys.lsb,
+        reverse,
+        check,
+        cots: extension,
+        shifts: receiver.shifts().to_vec(),
+        corrections,
+        coin_commitment: aesop::coin_commitment(&sid, &coin),
+    };
+    transcript.add(&msg.to_bytes());
+    let chi = chi(&transcript);
+    let state = LightServer2 { key, params, verifiable, transcript, party, trees, sender, client_shifts: m3.shifts.clone(), chi, setup, receiver, coin };
+    Some((state, msg))
+}
+
+/// Message 5. `None` if a check fails.
+pub fn client_rows(state: LightClient2, m4: &Light4) -> Option<(LightClient3, Light5)> {
+    let LightClient2 { params, commitment, mut transcript, party, setup, receiver } = state;
+    let Party { delta, sid, .. } = party;
+    let verifiable = commitment.is_some();
+    if m4.delta_lsb != setup.lsb {
+        return None;
+    }
+    let received = cot::reverse_receive(&sid, delta, &setup, &m4.reverse);
+    let mut punctured = Trees::puncture(&sid, 1, delta, &received, &m4.check)?;
+    let bind = aesop::bind_msg4(&transcript, m4.delta_lsb, &m4.reverse, &m4.check);
+    let setup_keys = punctured.extend_check(&sid, &bind, delta, server_setup(&params, verifiable), &m4.cots)?;
+    transcript.add(&m4.to_bytes());
+
+    let silent_setup = Cots { bits: setup.bits[aesop::REVERSE..].to_vec(), tags: setup.tags[aesop::REVERSE..].to_vec(), lsb: 0 };
+    let (received, masked, expected) = receiver.receive(&sid, chi(&transcript), &silent_setup, &m4.corrections)?;
+    let cots = received.expand(&sid);
+    let (sender, corrections) = silent::send(&sid, 1, delta, &setup_keys.keys, server_outputs(&params, verifiable));
+    let keys = sender.expand(&sid, &m4.shifts);
+    let mut shares = prep::shares(&params, &cots, 0, &keys, 0);
+    let mut prep = Prep::new(params, party, &shares);
+    wipe(&mut shares);
+    let msg = Light5 { even_sum: punctured.even_sum(&sid), corrections, masked, rows: prep.rows() };
+    transcript.add(&msg.to_bytes());
+    let chi = chi(&transcript);
+    let state = LightClient3 {
+        params,
+        commitment,
+        transcript,
+        party,
+        expected,
+        sender,
+        server_shifts: m4.shifts.clone(),
+        chi,
+        prep,
+        keys,
+        server_coin: m4.coin_commitment,
+    };
+    Some((state, msg))
+}
+
+/// Message 6. `None` if a check fails.
+pub fn server_rows(state: LightServer2, m5: &Light5) -> Option<(LightServer3, Light6)> {
+    let LightServer2 { key, params, verifiable, mut transcript, party, trees, sender, client_shifts, chi: chi_a, setup, receiver, coin } = state;
+    let sid = party.sid;
+    if m5.even_sum != trees.even_sum(&sid) {
+        return None;
+    }
+    let answer = sender.answer(&sid, chi_a, &client_shifts, m5.masked)?;
+    let keys = sender.expand(&sid, &client_shifts);
+    transcript.add(&m5.to_bytes());
+    let (received, masked, expected) = receiver.receive(&sid, chi(&transcript), &setup, &m5.corrections)?;
+    let cots = received.expand(&sid);
+    let mut shares = prep::shares(&params, &cots, 0, &keys, 0);
+    let mut prep = Prep::new(params, party, &shares);
+    wipe(&mut shares);
+    let msg = Light6 { answer, masked, rows: prep.rows() };
+    transcript.add(&msg.to_bytes());
+    let state = Server2 {
+        key,
+        params,
+        verifiable,
+        transcript,
+        party,
+        trees,
+        prep,
+        proof_bits: cots.bits[params.shares()..].to_vec(),
+        proof_tags: cots.tags[params.shares()..].to_vec(),
+        coin,
+    };
+    let transcript = state.transcript;
+    Some((LightServer3 { transcript, expected, client_rows: m5.rows.clone(), state }, msg))
+}
+
+/// Message 7. `None` if the server's answer to the check is wrong.
+pub fn client_products(state: LightClient3, m6: &Light6) -> Option<(Client3, Light7)> {
+    let LightClient3 { params, commitment, mut transcript, party, expected, sender, server_shifts, chi, mut prep, keys, server_coin } = state;
+    if m6.answer != expected {
+        return None;
+    }
+    transcript.add(&m6.to_bytes());
+    let product_bits = prep.product_bits(&m6.rows);
+    let msg = Light7 { answer: sender.answer(&party.sid, chi, &server_shifts, m6.masked)?, product_bits: product_bits.clone(), coin: rng::bytes() };
+    transcript.add(&msg.to_bytes());
+    let state = Client3 {
+        commitment,
+        transcript,
+        party,
+        prep,
+        product_bits,
+        proof_keys: keys.keys[params.shares()..].to_vec(),
+        server_coin,
+        coin: msg.coin,
+    };
+    Some((state, msg))
+}
+
+/// Message 8, which is `aesop`'s message 6. `None` if the client's answer to
+/// the check is wrong.
+pub fn server_products(state: LightServer3, m7: &Light7) -> Option<(Server3, Msg6)> {
+    let LightServer3 { expected, client_rows, mut state, .. } = state;
+    if m7.answer != expected {
+        return None;
+    }
+    state.transcript.add(&m7.to_bytes());
+    Some(aesop::products_with(state, &client_rows, &m7.product_bits, &m7.coin))
+}
+
+/// `aesop::exchange` for parameters with silent COTs.
+pub fn exchange(
+    params: Params,
+    key: &Key,
+    xs: &[&[u8]],
+    commitment: Option<[u8; 32]>,
+    wire: &mut dyn FnMut(usize, &mut Vec<u8>),
+) -> Option<Vec<[u8; 64]>> {
+    let verifiable = commitment.is_some();
+    let p = &params;
+    let mut n = 0;
+    let mut send = |mut bytes: Vec<u8>| {
+        n += 1;
+        wire(n, &mut bytes);
+        bytes
+    };
+    let (client, m) = aesop::client_start_for(params, commitment);
+    let (server, m) = aesop::server_start(key, &Msg1::from_bytes_for(&send(m.to_bytes()), p)?);
+    let (client, m) = client_trees(client, &Msg2::from_bytes(&send(m.to_bytes()))?)?;
+    let (server, m) = server_trees(server, &Light3::from_bytes(&send(m.to_bytes()), p)?)?;
+    let (client, m) = client_rows(client, &Light4::from_bytes(&send(m.to_bytes()), p, verifiable)?)?;
+    let (server, m) = server_rows(server, &Light5::from_bytes(&send(m.to_bytes()), p, verifiable)?)?;
+    let (client, m) = client_products(client, &Light6::from_bytes(&send(m.to_bytes()), p)?)?;
+    let (server, m) = server_products(server, &Light7::from_bytes(&send(m.to_bytes()), p)?)?;
+    let (client, m) = aesop::client_open(client, &Msg6::from_bytes_for(&send(m.to_bytes()), p)?)?;
+    let (server, m) = aesop::server_garble(server, &Msg7::from_bytes_for(&send(m.to_bytes()), p)?)?;
+    let client = aesop::client_check(client, Msg8::from_bytes_for(&send(m.to_bytes()), p, verifiable)?)?;
+    let (client, m) = aesop::client_inputs(client, xs);
+    let (server, m) = aesop::server_labels(server, &Msg9::from_bytes_for(&send(m.to_bytes()), p)?);
+    let (client, m) = aesop::client_evaluate(client, &Msg10::from_bytes_for(&send(m.to_bytes()), p)?);
+    let m = aesop::server_finish(server, &Msg11::from_bytes_for(&send(m.to_bytes()), p)?)?;
+    aesop::client_outputs(client, &Msg12::from_bytes_for(&send(m.to_bytes()), p)?)
+}

@@ -22,8 +22,6 @@ use crate::shake_block::{hash, wide};
 use crate::zeroize::wipe;
 
 const BLOCK: usize = 4;
-/// Authenticated bits for the right inputs of one block.
-const RANK: usize = 3;
 
 /// What the parties have to agree on beforehand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,6 +36,14 @@ pub struct Params {
 impl Params {
     /// The paper's parameters for a single evaluation.
     pub const PAPER: Params = Params { cipher: Cipher::Aes128, count: 1, statistical: 40 };
+    /// AESOP-light (Appendix C).
+    pub const LIGHT: Params = Params { cipher: Cipher::AsconPrfShort, count: 1, statistical: 40 };
+
+    /// Whether most COTs come from `aesop_silent` instead of SoftSpokenOT. As in
+    /// the paper, that goes with Ascon: AESOP-light.
+    pub fn silent(&self) -> bool {
+        self.cipher == Cipher::AsconPrfShort
+    }
 
     pub fn ands(&self) -> usize {
         self.count * self.cipher.ands()
@@ -48,30 +54,53 @@ impl Params {
         self.cipher.key_wires() + 128 * self.count
     }
 
-    /// Triples for each AND gate: the least `B` that Lemma 1 allows, with
-    /// `log2 M` rounded down.
-    pub fn bucket(&self) -> usize {
-        let log = self.ands().ilog2() as usize;
+    /// The least bucket size `B` that Lemma 1 allows for `m` buckets, with
+    /// `log2 m` rounded down.
+    fn bucket_for(&self, m: usize) -> usize {
+        let log = m.ilog2() as usize;
         (2..).find(|b| b + (b - 1) * log >= self.statistical).unwrap()
     }
 
+    /// Buckets in each group: one for each AND gate, or more if that allows a
+    /// smaller `B` and fewer triples. The extra buckets are thrown away, as in
+    /// the paper's Ascon circuit, whose 3,584 gates get 4,096 buckets of 4
+    /// instead of 3,584 buckets of 5.
+    pub fn slots(&self) -> usize {
+        let (a, p) = (self.ands(), self.ands().next_power_of_two());
+        if self.bucket_for(p) * p < self.bucket_for(a) * a { p } else { a }
+    }
+
+    /// Triples for each AND gate.
+    pub fn bucket(&self) -> usize {
+        self.bucket_for(self.slots())
+    }
+
     fn blocks(&self) -> usize {
+        self.slots() / BLOCK
+    }
+
+    /// The blocks that hold real gates.
+    fn gate_blocks(&self) -> usize {
         self.ands() / BLOCK
     }
 
+    fn rank(&self) -> usize {
+        self.cipher.right_rank()
+    }
+
     fn triples(&self) -> usize {
-        self.bucket() * self.ands()
+        self.bucket() * self.slots()
     }
 
     fn seeds(&self) -> usize {
-        (self.bucket() - 1) * self.blocks() * RANK
+        (self.bucket() - 1) * self.blocks() * self.rank()
     }
 
     /// How many authenticated bits the preprocessing uses: the masks of inputs
-    /// and AND gates, left inputs, right input seeds, and the masks of the
-    /// products.
+    /// and AND gates, left inputs, right input seeds, right inputs of the extra
+    /// buckets' first triples, and the masks of the products.
     pub fn shares(&self) -> usize {
-        self.inputs() + self.ands() + 2 * self.triples() + self.seeds()
+        self.inputs() + self.ands() + 2 * self.triples() + self.seeds() + self.slots() - self.ands()
     }
 
     /// How many bits of each value the leaky ANDs send and check. A wrong product
@@ -95,7 +124,7 @@ impl Params {
 
     /// The bits that both parties open for the buckets.
     pub fn opened(&self) -> usize {
-        self.seeds() + self.ands()
+        (self.bucket() - 1) * self.gate_blocks() * self.rank() + self.ands()
     }
 }
 
@@ -241,6 +270,7 @@ fn unpack_rows(bytes: &[u8], sigma: usize) -> Vec<u128> {
 
 /// Computes every wire's mask from those of the inputs and the AND gates.
 struct Masks<'a> {
+    cipher: Cipher,
     products: &'a [Share],
     next: usize,
     left: Vec<Share>,
@@ -252,7 +282,7 @@ impl<'a> Circuit for Masks<'a> {
     fn xor(&mut self, a: Share, b: Share) -> Share { a.xor(&b) }
     fn not(&mut self, a: Share) -> Share { a }
     fn and(&mut self, left: Share, right: Share) -> Share {
-        let j = slot(self.next);
+        let j = slot(self.cipher, self.next);
         self.next += 1;
         self.left[j] = left;
         self.right[j] = right;
@@ -260,10 +290,14 @@ impl<'a> Circuit for Masks<'a> {
     }
 }
 
-/// The place of the circuit's `i`-th AND gate in all arrays of gates.
+/// The place of the circuit's `i`-th AND gate in all arrays of gates. AES's
+/// S-boxes put their gates in blocks of `aesop_circuit::SLOT`.
 #[inline(always)]
-pub fn slot(i: usize) -> usize {
-    i / circuit::SBOX_ANDS * circuit::SBOX_ANDS + circuit::SLOT[i % circuit::SBOX_ANDS]
+pub fn slot(cipher: Cipher, i: usize) -> usize {
+    match cipher {
+        Cipher::AsconPrfShort => i,
+        _ => i / circuit::SBOX_ANDS * circuit::SBOX_ANDS + circuit::SLOT[i % circuit::SBOX_ANDS],
+    }
 }
 
 /// The masks of the inputs, of each AND gate's inputs and output, and of the
@@ -307,7 +341,7 @@ impl Drop for Material {
 /// Runs the circuit on masks.
 pub fn wire_masks(params: Params, party: Party, inputs: Vec<Share>, gate: Vec<Share>) -> Material {
     let empty = || vec![Share::default(); params.ands()];
-    let mut walk = Masks { products: &gate, next: 0, left: empty(), right: empty() };
+    let mut walk = Masks { cipher: params.cipher, products: &gate, next: 0, left: empty(), right: empty() };
     let outputs = circuit::encrypt(&mut walk, params.cipher, &inputs);
     let (left, right) = (std::mem::take(&mut walk.left), std::mem::take(&mut walk.right));
     Material { params, party, inputs, outputs, left, right, gate, product: Vec::new() }
@@ -353,11 +387,14 @@ impl Prep {
         let (inputs, rest) = shares.split_at(params.inputs());
         let (gate, rest) = rest.split_at(params.ands());
         let (x, rest) = rest.split_at(params.triples());
-        let (seeds, z) = rest.split_at(params.seeds());
+        let (seeds, rest) = rest.split_at(params.seeds());
+        let (extra, z) = rest.split_at(params.slots() - params.ands());
         let material = wire_masks(params, party, inputs.to_vec(), gate.to_vec());
         let mut y = material.right.clone();
-        for u in seeds.chunks_exact(RANK) {
-            y.extend_from_slice(&[u[0], u[1], u[2], u[0].xor(&u[1]).xor(&u[2])]);
+        y.extend_from_slice(extra);
+        for u in seeds.chunks_exact(params.rank()) {
+            let fourth = if params.rank() == 4 { u[3] } else { u[0].xor(&u[1]).xor(&u[2]) };
+            y.extend_from_slice(&[u[0], u[1], u[2], fourth]);
         }
         Prep { material, x: x.to_vec(), y, z: z.to_vec(), own_hash: Vec::new(), s: Vec::new() }
     }
@@ -426,7 +463,7 @@ impl Prep {
         s.absorb(b"aesop/buckets/v1");
         s.absorb(coin);
         let params = self.material.params;
-        let (ands, blocks) = (params.ands(), params.blocks());
+        let (ands, blocks, rank) = (params.ands(), params.blocks(), params.rank());
         let mut opened = Vec::with_capacity(params.opened());
         let mut moves = Vec::with_capacity(params.bucket() - 1);
         let mut left = self.x[..ands].to_vec();
@@ -437,11 +474,11 @@ impl Prep {
             let shift = (u64::from_le_bytes(r[..8].try_into().unwrap()) % blocks as u64) as usize;
             let turn = r[8] as usize % BLOCK;
             moves.push((shift, turn));
-            for k in 0..blocks {
+            for k in 0..params.gate_blocks() {
                 for q in 0..BLOCK {
                     let from = moved(&params, group, k, q, shift, turn);
                     left[BLOCK * k + q] = left[BLOCK * k + q].xor(&self.x[from]);
-                    if q < RANK {
+                    if q < rank {
                         opened.push(self.y[BLOCK * k + q].xor(&self.y[from]));
                     }
                 }
@@ -458,7 +495,7 @@ impl Prep {
 
 /// Where the triple of group `group` for gate `q` of block `k` comes from.
 fn moved(params: &Params, group: usize, k: usize, q: usize, shift: usize, turn: usize) -> usize {
-    group * params.ands() + (k + shift) % params.blocks() * BLOCK + (q + turn) % BLOCK
+    group * params.slots() + (k + shift) % params.blocks() * BLOCK + (q + turn) % BLOCK
 }
 
 /// A party that knows the buckets and opens differences.
@@ -491,7 +528,8 @@ impl Buckets {
         let theirs = self.material.party.check(OPEN_LABEL, self.opened.iter(), other)?;
         let bits: Vec<u8> = self.opened.iter().zip(&theirs).map(|(s, b)| s.bit ^ b).collect();
         let params = self.material.params;
-        let (right, left) = bits.split_at(params.seeds());
+        let rank = params.rank();
+        let (right, left) = bits.split_at(params.opened() - params.ands());
         let mut product = Vec::with_capacity(params.ands());
         for j in 0..params.ands() {
             let (k, q) = (j / BLOCK, j % BLOCK);
@@ -499,8 +537,8 @@ impl Buckets {
             for group in 1..params.bucket() {
                 let (shift, turn) = self.moves[group - 1];
                 let from = moved(&params, group, k, q, shift, turn);
-                let d = &right[((group - 1) * params.blocks() + k) * RANK..][..RANK];
-                let bit = if q < RANK { d[q] } else { d[0] ^ d[1] ^ d[2] };
+                let d = &right[((group - 1) * params.gate_blocks() + k) * rank..][..rank];
+                let bit = if q < rank { d[q] } else { d[0] ^ d[1] ^ d[2] };
                 z = z.xor(&self.z[from]).xor(&self.x[from].times(bit));
             }
             product.push(z.xor(&self.material.right[j].times(left[j])));

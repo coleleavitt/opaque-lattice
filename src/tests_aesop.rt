@@ -5,10 +5,11 @@ use crate::aesop_ot::{self as ot4, rijndael256};
 use crate::aesop_circuit::{self as circuit, Cipher, Circuit};
 use crate::aesop_cot::{self as cot, Trees};
 use crate::aesop_garble as garble;
+use crate::aesop_silent as silent;
 use crate::aesop_zk as zk;
 use crate::aesop_prep::{self as prep, Material, Params, Party, Prep, Share};
 use crate::sha256::sha256;
-use crate::{aesop, gf128, hex, keccak, rng, shake_block};
+use crate::{aesop, ascon, gf128, hex, keccak, rng, shake_block};
 
 /// The fixtures of `emp-ot` derive all their inputs from labels.
 fn derive(label: &str, out: &mut [u8]) {
@@ -221,8 +222,20 @@ fn circuits(check: &mut dyn FnMut(&str, bool)) {
         aes_plain(Cipher::Aes256, &h("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), &h("00112233445566778899aabbccddeeff"))
             == h("8ea2b7ca516745bfeafc49904b496089"),
     );
-    let sizes = [Cipher::Aes128, Cipher::Aes256].map(|c| (c.ands(), c.schedule_ands(), c.key_wires()));
-    check("aesop circuit sizes", sizes == [(ANDS, 1120, KEY_WIRES), (6272, 1456, 672)]);
+    let sizes = [Cipher::Aes128, Cipher::Aes256, Cipher::AsconPrfShort].map(|c| (c.ands(), c.schedule_ands(), c.key_wires()));
+    check("aesop circuit sizes", sizes == [(ANDS, 1120, KEY_WIRES), (6272, 1456, 672), (3584, 0, 128)]);
+
+    // The reference code's LWC_PRFS_KAT_128_128.txt, counts 1, 2 and 17.
+    let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let message: Vec<u8> = (16..32).collect();
+    let kat = [(0, "b31643d698dfa8b8fa2904af5d1daeef"), (1, "6db84e534636f21f860483e9c5b8d298"), (16, "0590328f42cf96d3302b4feed421fa8d")];
+    check("ascon-prf-short known answers", kat.iter().all(|(len, tag)| ascon::prf_short(&key, &message[..*len]).to_vec() == h(tag)));
+    let mut same = aes_plain(Cipher::AsconPrfShort, &key, &message) == h("0590328f42cf96d3302b4feed421fa8d");
+    for _ in 0..8 {
+        let (k, m): ([u8; 16], [u8; 16]) = (rng::bytes(), rng::bytes());
+        same &= aes_plain(Cipher::AsconPrfShort, &k, &m) == ascon::prf_short(&k, &m);
+    }
+    check("aesop Ascon-PRFShort circuit equals Ascon-PRFShort", same);
     // FIPS 180-4's examples.
     check("sha256 abc", hex::encode(&sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     check("sha256 empty", hex::encode(&sha256(b"")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -240,6 +253,9 @@ fn circuits(check: &mut dyn FnMut(&str, bool)) {
     let bucket = |count: usize, statistical: usize| Params { count, statistical, ..PAPER }.bucket();
     // The paper changes from 4 to 3 at 128 evaluations.
     check("aesop bucket sizes", [bucket(1, 40), bucket(64, 40), bucket(128, 40), bucket(1, 64)] == [4, 4, 3, 6]);
+    let ascon = Params { cipher: Cipher::AsconPrfShort, ..PAPER };
+    // Appendix C: 4,096 buckets of 4 for the 3,584 gates.
+    check("aesop Ascon buckets", (ascon.slots(), ascon.bucket()) == (4096, 4));
 }
 
 /// Trees for `delta` with the level sums handed over directly.
@@ -249,6 +265,102 @@ fn dealt_trees(sid: &cot::Sid, instance: u64, delta: u128) -> (Trees, Trees) {
         cot::base_tables(&sums).iter().zip(cot::base_choices(delta)).map(|(t, c)| t[c as usize]).collect();
     let punctured = Trees::puncture(sid, instance, delta, &cot::sums_from_base(&chosen), &check).unwrap();
     (whole, punctured)
+}
+
+/// Setup COTs from a trusted dealer.
+fn dealt_cots(delta: u128, n: usize) -> (cot::Cots, cot::Keys) {
+    let bits: Vec<u8> = (0..n).map(|_| rng::bytes::<1>()[0] & 1).collect();
+    let keys: Vec<u128> = (0..n).map(|_| u128::from_le_bytes(rng::bytes())).collect();
+    let tags = bits.iter().zip(&keys).map(|(b, k)| k ^ delta & cot::mask(*b as u128)).collect();
+    (cot::Cots { bits, tags, lsb: 0 }, cot::Keys { keys, lsb: 0 })
+}
+
+/// A run of the silent COTs. The sender may add `error` to one correction.
+/// Returns whether the receiver accepts the honest answer, the receiver's
+/// verdicts on the answers of a sender that guesses its bits for tree 0 right
+/// and wrong, and the COTs.
+fn run_silent(outputs: usize, error: Option<(usize, u128)>) -> (bool, [bool; 2], cot::Cots, cot::Keys, u128) {
+    let sid = [9u64, 8, 7, 6];
+    let delta = u128::from_le_bytes(rng::bytes());
+    let (setup, setup_keys) = dealt_cots(delta, silent::setup_cots(outputs));
+    let receiver = silent::receive_start(1, &setup.bits, outputs);
+    let (sender, mut corrections) = silent::send(&sid, 1, delta, &setup_keys.keys, outputs);
+    if let Some((i, e)) = error {
+        corrections[i] ^= e;
+    }
+    let chi = u128::from_le_bytes(rng::bytes());
+    let shifts = receiver.shifts().to_vec();
+    let (received, masked, expected) = receiver.receive(&sid, chi, &setup, &corrections).unwrap();
+    let honest = sender.answer(&sid, chi, &shifts, masked).unwrap() == expected;
+    // The sender knows everything but the receiver's bits. It takes a guess at
+    // those of tree 0, computes the receiver's leaves for it, and adds their
+    // errors to its sum.
+    let guessed = [true, false].map(|right| {
+        let mut bits = setup.bits[..silent::DEPTH].to_vec();
+        if !right {
+            bits[0] ^= 1;
+        }
+        let tags: Vec<u128> = (0..silent::DEPTH).map(|i| setup_keys.keys[i] ^ delta & cot::mask(bits[i] as u128)).collect();
+        let mut leaves = silent::receive_tree(&sid, 1, 0, &corrections[..silent::DEPTH], &tags, &bits);
+        let leaf = bits.iter().fold(0, |a, b| 2 * a + 1 - *b as usize);
+        leaves[leaf] ^= delta;
+        let mut errors = vec![0u128; sender.leaves.len()];
+        for j in 0..256 {
+            errors[j] = sender.leaves[j] ^ leaves[j];
+        }
+        let power = gf128::mul_power(chi, 2 * silent::N);
+        let mut sum = 0;
+        for s in 0..silent::instances(outputs) {
+            sum = gf128::mul(sum, power) ^ silent::combine(chi, &silent::spread(&errors, &shifts, s), None).0;
+        }
+        silent::answer_with(&sender, &sid, chi, &shifts, masked, sum) == expected
+    });
+    (honest, guessed, received.expand(&sid), sender.expand(&sid, &shifts), delta)
+}
+
+fn silent_cots(check: &mut dyn FnMut(&str, bool)) {
+    // Karatsuba against the product bit by bit, on short polynomials padded to
+    // the full length.
+    let mut same = true;
+    for _ in 0..4 {
+        let mut a = vec![0u64; silent::N.div_ceil(128) * 2];
+        let mut b = a.clone();
+        let (x, y) = (u64::from_le_bytes(rng::bytes()), u64::from_le_bytes(rng::bytes()));
+        a[0] = x;
+        b[0] = y;
+        // `X^(N - 1) * y` wraps around to `X^(N - 1 + i)` for bit `i`.
+        let wide = gf128::clmul64(x, y);
+        let product = silent::times_h(&a, &b);
+        same &= product[0] == wide as u64 && product[1] == (wide >> 64) as u64 && product[2..].iter().all(|w| *w == 0);
+        let top = silent::N - 1;
+        a = vec![0u64; a.len()];
+        a[top / 64] = 1 << (top % 64);
+        let wrapped = silent::times_h(&a, &b);
+        // X^(N-1) * y: bit 0 of y stays at N - 1, the others wrap to 0.
+        same &= wrapped[top / 64] >> (top % 64) & 1 == y & 1 && wrapped[0] == y >> 1;
+    }
+    check("aesop silent: product modulo X^N - 1", same);
+
+    let outputs = 20_000;
+    let (accepted, _, cots, keys, delta) = run_silent(outputs, None);
+    let good = cots.bits.len() == outputs
+        && keys.keys.len() == outputs
+        && (0..outputs).all(|i| cots.tags[i] == keys.keys[i] ^ delta & cot::mask(cots.bits[i] as u128));
+    let ones = cots.bits.iter().map(|b| *b as usize).sum::<usize>();
+    check("aesop silent: tag = key + bit * delta for all COTs, half of the bits are 1", accepted && good && ones > 9_500 && ones < 10_500);
+
+    // A wrong correction always makes the receiver's leaves wrong.
+    let caught = [0, 7, 1199, 2399].iter().all(|i| !run_silent(outputs, Some((*i, 1 << 77))).0);
+    check("aesop silent: a wrong correction is caught", caught);
+
+    // A sender that adds an error to the correction for level 0 of tree 0
+    // changes the leaves in the half of the tree that the receiver's error is
+    // not in. It can predict the receiver's view from a guess at that half, and
+    // its answer passes if and only if the guess is right: one bit of the
+    // error's position, with chance 1/2. (A guess at the lowest bit would not
+    // matter: the view does not depend on it.)
+    let (_, guessed, ..) = run_silent(outputs, Some((0, 5)));
+    check("aesop silent: an answer for a guessed error position passes only if right", guessed == [true, false]);
 }
 
 fn cheating_extend(trees: &mut Trees, sid: &cot::Sid, bind: &[u8; 32], n: usize, guess: usize) -> cot::Extension {
@@ -513,8 +625,8 @@ fn run_garbled(k: &[u8], x: &[u8], fault: GarbleFault) -> (Option<Vec<u8>>, Vec<
     let zeros: Vec<u128> = (0..PAPER.inputs()).map(|_| u128::from_le_bytes(rng::bytes())).collect();
     let mut labels: Vec<u128> = zeros.iter().zip(&values).map(|(l, v)| l ^ delta & cot::mask(*v as u128)).collect();
     match fault {
-        GarbleFault::Mask(i) => s.left[prep::slot(i)].bit ^= 1,
-        GarbleFault::Product(i) => s.product[prep::slot(i)].bit ^= 1,
+        GarbleFault::Mask(i) => s.left[prep::slot(Cipher::Aes128, i)].bit ^= 1,
+        GarbleFault::Product(i) => s.product[prep::slot(Cipher::Aes128, i)].bit ^= 1,
         GarbleFault::Label(i) => labels[KEY_WIRES + i] ^= delta,
         _ => {}
     }
@@ -522,8 +634,8 @@ fn run_garbled(k: &[u8], x: &[u8], fault: GarbleFault) -> (Option<Vec<u8>>, Vec<
     match fault {
         GarbleFault::Row(i, row, e) => tables.rows[i][row] ^= e,
         GarbleFault::Select(i) => tables.select[i] ^= 1,
-        GarbleFault::Mask(i) => s.left[prep::slot(i)].bit ^= 1,
-        GarbleFault::Product(i) => s.product[prep::slot(i)].bit ^= 1,
+        GarbleFault::Mask(i) => s.left[prep::slot(Cipher::Aes128, i)].bit ^= 1,
+        GarbleFault::Product(i) => s.product[prep::slot(Cipher::Aes128, i)].bit ^= 1,
         _ => {}
     }
     let trace = garble::evaluate(&c, &tables, &labels, &values);
@@ -774,6 +886,113 @@ fn wire(check: &mut dyn FnMut(&str, bool)) {
     check("aesop: a flipped bit in any message gives no output", caught);
 }
 
+/// AESOP-light's messages on the wire, and a flipped bit in each of them.
+fn light(check: &mut dyn FnMut(&str, bool)) {
+    use crate::aesop_light as light;
+    let p = Params::LIGHT;
+    let k = aesop::derive_key_for(Cipher::AsconPrfShort, &rng::bytes(), b"");
+    let mut messages: Vec<Vec<u8>> = Vec::new();
+    let out = aesop::exchange(p, &k, &[b"x"], Some(k.commitment()), &mut |_, b| messages.push(b.clone()));
+    check("aesop-light VOPRF: output is the PRF", out == Some(vec![aesop::eval(&k, b"x")]));
+    let again = |n: usize, b: &[u8]| -> Option<Vec<u8>> {
+        Some(match n {
+            3 => light::Light3::from_bytes(b, &p)?.to_bytes(),
+            4 => light::Light4::from_bytes(b, &p, true)?.to_bytes(),
+            5 => light::Light5::from_bytes(b, &p, true)?.to_bytes(),
+            6 => light::Light6::from_bytes(b, &p)?.to_bytes(),
+            _ => light::Light7::from_bytes(b, &p)?.to_bytes(),
+        })
+    };
+    let mut good = messages.len() == light::MESSAGES;
+    for n in 3..8 {
+        let m = &messages[n - 1];
+        good &= again(n, m).as_ref() == Some(m) && again(n, &m[..m.len() - 1]).is_none() && again(n % 5 + 3, m).is_none();
+    }
+    check("aesop-light messages: roundtrip, and strict lengths and tags", good);
+
+    // Bits of the shifts, the corrections, the masked sums and the answers, and
+    // anywhere else.
+    let mut caught = true;
+    for n in 1..light::MESSAGES + 1 {
+        let out = aesop::exchange(p, &k, &[b"x"], None, &mut |i, b| {
+            if i == n {
+                let at = 1 + rng::below(b.len() as u64 - 1) as usize;
+                b[at] ^= 1 << rng::below(8);
+            }
+        });
+        caught &= out.is_none();
+    }
+    let sizes = aesop::run_batch(p, &k, &[b"x"], None).1;
+    let spots = [
+        (3, sizes[2] - 1),
+        (4, sizes[3] - 33),
+        (4, sizes[3] - 33 - 16 * 3600 - 1),
+        (5, 17),
+        (5, sizes[4] - p.rows_len() - 16),
+        (6, 1),
+        (6, 33),
+        (7, 1),
+    ];
+    for (n, at) in spots {
+        let out = aesop::exchange(p, &k, &[b"x"], None, &mut |i, b| {
+            if i == n {
+                b[at] ^= 4;
+            }
+        });
+        caught &= out.is_none();
+    }
+    check("aesop-light: a flipped bit in any message gives no output", caught);
+}
+
+/// Each check of AESOP-light's extra messages stops the party at once.
+fn light_checks(check: &mut dyn FnMut(&str, bool)) {
+    use crate::aesop_light as light;
+    let k = aesop::derive_key_for(Cipher::AsconPrfShort, &rng::bytes(), b"");
+    // Message n changed by `change`, with the sender's transcript following.
+    let stops = |n: usize, change: &dyn Fn(&mut Vec<u8>), delta: u128| -> Option<usize> {
+        let (client, m1) = aesop::client_start_for(Params::LIGHT, None);
+        let (server, m2) = aesop::server_start_with(&k, &m1, delta);
+        let (client, m3) = light::client_trees(client, &m2)?;
+        let (server, m4) = light::server_trees(server, &m3)?;
+        let mut b = m4.to_bytes();
+        if n == 4 {
+            change(&mut b);
+        }
+        let Some((client, m5)) = light::client_rows(client, &light::Light4::from_bytes(&b, &Params::LIGHT, false)?) else { return Some(5) };
+        let mut b = m5.to_bytes();
+        if n == 5 {
+            change(&mut b);
+        }
+        let Some((server, m6)) = light::server_rows(server, &light::Light5::from_bytes(&b, &Params::LIGHT, false)?) else { return Some(6) };
+        let mut b = m6.to_bytes();
+        if n == 6 {
+            change(&mut b);
+        }
+        let Some((_, m7)) = light::client_products(client, &light::Light6::from_bytes(&b, &Params::LIGHT)?) else { return Some(7) };
+        let mut b = m7.to_bytes();
+        if n == 7 {
+            change(&mut b);
+        }
+        let Some(_) = light::server_products(server, &light::Light7::from_bytes(&b, &Params::LIGHT)?) else { return Some(8) };
+        None
+    };
+    let delta = || u128::from_le_bytes(rng::bytes()) & !3 | 2;
+    let at = |i: usize| move |b: &mut Vec<u8>| b[i] ^= 1;
+    let odd = stops(0, &|_| {}, delta() | 1);
+    check("aesop-light: honest steps pass, and the client stops at an odd server delta", stops(0, &|_| {}, delta()).is_none() && odd == Some(5));
+    // Message 4 ends with the corrections and the coin's commitment.
+    let m4_len = {
+        let (client, m1) = aesop::client_start_for(Params::LIGHT, None);
+        let (server, m2) = aesop::server_start(&k, &m1);
+        let (_, m3) = light::client_trees(client, &m2).unwrap();
+        light::server_trees(server, &m3).unwrap().1.to_bytes().len()
+    };
+    check("aesop-light: the client catches a wrong correction at the check", stops(4, &at(m4_len - 33 - 100), delta()) == Some(7));
+    check("aesop-light: the server catches a wrong proof that the client's delta is odd", stops(5, &at(1), delta()) == Some(6));
+    check("aesop-light: the client catches a wrong answer to its check", stops(6, &at(1), delta()) == Some(7));
+    check("aesop-light: the server catches a wrong answer to its check", stops(7, &at(1), delta()) == Some(8));
+}
+
 fn key() -> aesop::Key {
     aesop::derive_key(&rng::bytes(), b"alice@example.org")
 }
@@ -790,11 +1009,15 @@ fn whole_protocol(check: &mut dyn FnMut(&str, bool)) {
     println!("     AESOP, verifiable: {} bytes, {} ms for both parties", sizes.iter().sum::<usize>(), start.elapsed().as_millis());
     check("aesop VOPRF: output is the PRF", out == Some(aesop::eval(&k, x)));
     let k256 = aesop::derive_key_for(Cipher::Aes256, &rng::bytes(), b"");
+    let kascon = aesop::derive_key_for(Cipher::AsconPrfShort, &rng::bytes(), b"");
     let batch: [&[u8]; 3] = [b"", b"one", b"two"];
     for (params, key, verifiable) in [
         (Params { count: 3, ..PAPER }, &k, false),
         (Params { cipher: Cipher::Aes256, ..PAPER }, &k256, true),
-        (Params { cipher: Cipher::Aes256, statistical: 64, count: 1 }, &k256, false),
+        (Params { cipher: Cipher::Aes256, statistical: 64, ..PAPER }, &k256, false),
+        (Params::LIGHT, &kascon, false),
+        (Params::LIGHT, &kascon, true),
+        (Params { count: 3, ..Params::LIGHT }, &kascon, false),
     ] {
         let xs = &batch[..params.count];
         let commitment = if verifiable { Some(key.commitment()) } else { None };
@@ -812,6 +1035,7 @@ pub fn run(check: &mut dyn FnMut(&str, bool)) {
     primitives(check);
     base_ot(check);
     correlated_ot(check);
+    silent_cots(check);
     circuits(check);
     preprocessing(check);
     proofs(check);
@@ -819,4 +1043,6 @@ pub fn run(check: &mut dyn FnMut(&str, bool)) {
     whole_protocol(check);
     cheating_parties(check);
     wire(check);
+    light(check);
+    light_checks(check);
 }

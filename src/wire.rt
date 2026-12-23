@@ -137,4 +137,9 @@ pub mod tag {
     pub const CASCADE_KE1: u8 = 62;
     pub const CASCADE_KE2: u8 = 63;
     pub const CASCADE_REGISTRATION: u8 = 64;
+    pub const AESOP_LIGHT3: u8 = 42;
+    pub const AESOP_LIGHT4: u8 = 43;
+    pub const AESOP_LIGHT5: u8 = 44;
+    pub const AESOP_LIGHT6: u8 = 45;
+    pub const AESOP_LIGHT7: u8 = 46;
 }
