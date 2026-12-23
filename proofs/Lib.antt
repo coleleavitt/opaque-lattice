@@ -3,6 +3,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod BigEndian
 pub mod HmacExamples
+pub mod LegendreCorrect
 pub mod PoolCorrect
 pub mod PoolPacking
 pub mod Sha512Answers

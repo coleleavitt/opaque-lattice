@@ -64,6 +64,7 @@ mod tests_mldsa;
 mod tests_mlkem;
 mod tests_opaque;
 mod tests_opaque_legendre;
+mod tests_kos_audit;
 mod tests_ot;
 mod tests_pool;
 mod tests_proved;
@@ -123,6 +124,7 @@ fn main() -> ExitCode {
     tests_aesop::run(&mut |n: &str, ok: bool| check(n, ok, &mut failures));
     tests_cascade::run(&mut |n: &str, ok: bool| check(n, ok, &mut failures));
     tests_proved::run(&mut |n: &str, ok: bool| check(n, ok, &mut failures));
+    tests_kos_audit::run(&mut |n: &str, ok: bool| check(n, ok, &mut failures));
     println!("failures: {}", failures);
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

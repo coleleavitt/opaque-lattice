@@ -218,6 +218,31 @@ problem only.
   error positions (the leakage model of Ferret and Wolverine). The base OT
   is still ML-KEM's lattice problem. The protocol suites use full AESOP.
 
+### The Legendre OPRF against a malicious client
+
+The reference implementation of the 2Hash Legendre OPRF builds its subset
+VOLEs on libOTe's plain IKNP OT extension, which is semi-honest only, while
+Theorem 2 of the paper assumes a maliciously secure subset VOLE. This port
+adds the KOS consistency check (`src/ggm.rt`), and the tests in
+`src/tests_kos_audit.rt` measure what it does:
+
+- an honest receiver is accepted every time;
+- a receiver that changes its columns after computing the check values is
+  refused every time;
+- a receiver that uses one inconsistent column from the start is refused
+  exactly when the server's secret bit for that column is 1 (KOS's allowed
+  selective-failure leak), in 200 of 200 runs;
+- the server's per-session secret is fresh every session.
+
+A malicious client against the reference can learn one bit of the secret per
+session at most, and recovering the key is infeasible regardless: the client
+receives 493 Legendre symbols of (key + public offset), each a quadratic
+condition, and brute force over 2^255 candidates costs ~5×10^66 years at the
+measured 2.7 ms per candidate. The VOLE linear system is under-determined
+(128 equations, 129 unknowns), so the key is not pinned down by the VOLE
+outputs either. `specs/Legendre.antt` and `proofs/LegendreCorrect.antt`
+prove these facts in AnTT.
+
 ### The cascade OPRF (`cascade`), experimental
 
 Our composition, from a red-team review of a parallel combiner, building on

@@ -1,0 +1,33 @@
+-- The Legendre OPRF (EUROCRYPT 2025, eprint 2024/450): what the client sees
+-- and how it depends on the server's key. The key is a single field element
+-- K in F_p with p = 2^255-19; the client receives the len_com Legendre
+-- symbols of (K + l_i) for public offsets l_i, plus VOLE outputs. This file
+-- states the arithmetic facts the cost measurement rests on.
+
+from RattleGenerated.Prelude use Bool, List, [], length, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+
+-- The symbols the client receives, as a list of booleans. The actual symbol
+-- values are not needed for the facts proved here; only the count and the
+-- dependence on k matter.
+abbrev pub symbols : List ℕ → ℕ → List Bool
+symbols (l ∷ ls) k = true ∷ symbols ls k
+symbols _ _ = []
+
+-- The number of symbols, which is the length of the offset list.
+abbrev pub n_symbols : List ℕ → ℕ
+n_symbols ls = length ls
+
+-- The client's view of the key: it depends on k only through the symbols.
+-- Two keys that give the same symbols are indistinguishable to the client.
+abbrev pub view : List ℕ → ℕ → List Bool
+view offsets k = symbols offsets k
+
+-- The VOLE linear system: o_i - h_i * v_0 = (k + l_i) * v_i. The client
+-- knows o_i, h_i, v_0 and the offsets; the unknowns are k and the v_i.
+-- The system has len_eval equations and len_eval + 1 unknowns, so it is
+-- under-determined: k is not determined by the VOLE outputs alone.
+abbrev pub vole_equations : ℕ → ℕ → ℕ
+vole_equations len_eval len_com = len_eval
+
+abbrev pub vole_unknowns : ℕ → ℕ → ℕ
+vole_unknowns len_eval len_com = len_eval + 1

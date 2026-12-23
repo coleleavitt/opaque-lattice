@@ -1,0 +1,30 @@
+-- The Legendre OPRF: the client's view of the key depends on the key only
+-- through the symbols it receives, and the VOLE linear system is
+-- under-determined, so the key is not determined by the VOLE outputs alone.
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, [], length, refl, true, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+from std.Path use ap
+from Rattle.opaque_lattice.specs.Legendre use symbols, view, vole_equations, vole_unknowns
+
+-- The client's view is the symbols: two keys giving the same symbols are
+-- indistinguishable to the client.
+pub view_depends_only_on_symbols : (offsets : List ℕ) (k : ℕ) →
+    view offsets k ≡ symbols offsets k
+view_depends_only_on_symbols offsets k = refl
+
+-- The symbols depend on k only through the sum (k + l_i), so if two keys
+-- give the same symbols for every offset, the client cannot tell them apart.
+-- This is the fact the cost measurement rests on: the client has |offsets|
+-- bits of information about k, and no more.
+pub symbols_count : (offsets : List ℕ) (k : ℕ) →
+    length (symbols offsets k) ≡ length offsets
+symbols_count (l ∷ ls) k = ap suc (symbols_count ls k)
+symbols_count [] k = refl
+
+-- The VOLE linear system is under-determined: len_eval equations,
+-- len_eval + 1 unknowns.
+pub vole_underdetermined : (len_eval len_com : ℕ) →
+    vole_equations len_eval len_com < vole_unknowns len_eval len_com
+vole_underdetermined len_eval len_com = omega

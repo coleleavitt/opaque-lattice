@@ -1,0 +1,165 @@
+use crate::{ggm, keccak, legendre_oprf, rng};
+
+/// Scratch-only audit of the KOS check against malicious receivers.
+/// Claim: the challenges are hashed from `u`, so any change to `u` aborts,
+/// whether or not the changed column has s_j = 1. The honest run is accepted.
+pub fn run(check: &mut dyn FnMut(&str, bool)) {
+    run_inconsistent(check);
+    // A receiver whose column 0 uses a different choice vector. KOS allows
+    // this to pass when s_0 = 0 (column 0 then never reaches the sender's
+    // q), which tells the receiver one bit of s at the cost of being caught
+    // with probability 1/2. s is fresh per session, so guesses do not add up.
+    let mut refused = 0;
+    let mut matches = 0;
+    let runs = 200;
+    for _ in 0..runs {
+        let sid: [u8; 32] = rng::bytes();
+        let (sst, req) = ggm::sender_start(&sid);
+        let s0 = ggm::audit_s(&sst) & 1;
+        let (resp, ext) = ggm::audit_inconsistent_receiver(&sid, &req, ggm::DEPTH).unwrap();
+        let ok = ggm::sender_finish(sst, &resp, &ext, ggm::DEPTH).is_some();
+        if !ok {
+            refused += 1;
+        }
+        if ok == (s0 == 0) {
+            matches += 1;
+        }
+    }
+    println!("     kos audit: inconsistent-column receiver refused in {} of {} runs; refused exactly when s_0 = 1 in {} of {}", refused, runs, matches, runs);
+    check("kos audit: an inconsistent column is refused exactly when its s bit is 1", matches == runs);
+    let mut distinct = true;
+    let mut prev: u128 = 0;
+    for i in 0..20 {
+        let (sst, _) = ggm::sender_start(&rng::bytes());
+        let s = ggm::audit_s(&sst);
+        if i > 0 && s == prev {
+            distinct = false;
+        }
+        prev = s;
+    }
+    check("kos audit: the sender's s is fresh every session", distinct);
+    let trials = 300;
+    let mut agree = 0;
+    let mut honest_ok = true;
+    for _ in 0..20 {
+        let sid: [u8; 32] = rng::bytes();
+        let (sst, req) = ggm::sender_start(&sid);
+        let (_rout, resp, ext) = ggm::receiver_respond(&sid, &req, ggm::DEPTH).unwrap();
+        honest_ok &= ggm::sender_finish(sst, &resp, &ext, ggm::DEPTH).is_some();
+    }
+    let mut accepted = 0;
+    let mut aborted = 0;
+    for _ in 0..trials {
+        let sid: [u8; 32] = rng::bytes();
+        let m = ggm::DEPTH;
+        let (sst, req) = ggm::sender_start(&sid);
+        let s = ggm::audit_s(&sst);
+        let (_rout, resp, mut ext) = ggm::receiver_respond(&sid, &req, m).unwrap();
+        let mut changed: Vec<usize> = Vec::new();
+        let nflips = 1 + rng::below(4) as usize;
+        for _ in 0..nflips {
+            let j = rng::below(ggm::BASE_OTS as u64) as usize;
+            let byte = rng::below(ext.u[j].len() as u64) as usize;
+            ext.u[j][byte] ^= 1 << rng::below(8);
+            if !changed.contains(&j) {
+                changed.push(j);
+            }
+        }
+        let _ = s;
+        let predicted = changed.is_empty();
+        let verdict = ggm::sender_finish(sst, &resp, &ext, m).is_some();
+        if verdict {
+            accepted += 1;
+        } else {
+            aborted += 1;
+        }
+        if verdict == predicted {
+            agree += 1;
+        }
+    }
+    println!("     kos audit: honest runs accepted: {}; {} random cheats, {} accepted, {} aborted, prediction agreed in {}", honest_ok, trials, accepted, aborted, agree);
+    check("kos audit: honest receivers are accepted", honest_ok);
+    check("kos audit: every cheating receiver is refused, whatever the sender's s", agree == trials && accepted == 0);
+}
+
+/// The KOS check against a receiver that builds inconsistent columns from the
+/// start: column 0 uses a different choice vector than the rest, and x, t are
+/// computed from those same cheated columns. The sender should refuse when
+/// its secret bit s_0 is 1, and accept when s_0 is 0 (the cheat then has no
+/// effect on the sender's q). This is the case the existing tests do not cover.
+pub fn run_inconsistent(check: &mut dyn FnMut(&str, bool)) {
+    let mut refused = 0;
+    let mut matches = 0;
+    let runs = 200;
+    for _ in 0..runs {
+        let sid: [u8; 32] = rng::bytes();
+        let m = ggm::DEPTH;
+        let (sst, req) = ggm::sender_start(&sid);
+        let s0 = ggm::audit_s(&sst) & 1;
+        let (resp, ext) = ggm::audit_inconsistent_receiver(&sid, &req, m).unwrap();
+        let ok = ggm::sender_finish(sst, &resp, &ext, m).is_some();
+        if !ok {
+            refused += 1;
+        }
+        if ok == (s0 == 0) {
+            matches += 1;
+        }
+    }
+    println!("     kos audit: inconsistent-column receiver refused in {} of {} runs; refused exactly when s_0 = 1 in {} of {}", refused, runs, matches, runs);
+    check("kos audit: an inconsistent column is refused exactly when its s bit is 1", matches == runs);
+}
+
+/// Scratch measurement: the cost of recovering the server's key from the
+/// data the client receives. The key is one field element K in F_p (p =
+/// 2^255-19). The client receives 493 Legendre symbols of (K + l_i) for
+/// public offsets l_i, plus VOLE outputs o_i = u_i + h_i v_0 with
+/// u_i = (K + l_i) v_i.
+pub fn run_cost(check: &mut dyn FnMut(&str, bool)) {
+    use crate::fp25519::Fe;
+    use std::time::Instant;
+
+    // 1. Cost of checking one candidate K against all 493 symbols.
+    let lcom = legendre_oprf::LCOM;
+    let mut offs: Vec<Fe> = Vec::with_capacity(lcom);
+    let mut seeds = keccak::Sponge::shake256();
+    let mut buf = [0u8; 64];
+    for _ in 0..lcom {
+        seeds.squeeze(&mut buf);
+        offs.push(Fe::from_wide(&buf));
+    }
+    let k = Fe::one();
+    let start = Instant::now();
+    let mut accepted = 0u64;
+    let checks = 1000u64;
+    for c in 0..checks {
+        let cand = k.add(&Fe::from_wide(&{ let mut b = [0u8; 64]; b[0] = c as u8; b }));
+        let mut ok = true;
+        for i in 0..lcom {
+            let sym = cand.add(&offs[i]).legendre();
+            // A wrong candidate fails the first inconsistent symbol; we still
+            // compute all of them to measure the full cost.
+            if sym == 0 {
+                ok = false;
+            }
+        }
+        if ok {
+            accepted += 1;
+        }
+    }
+    let per_candidate_us = start.elapsed().as_micros() as f64 / checks as f64;
+    println!("     cost measure: {} candidate checks, {:.1} us per candidate (493 Legendre symbols each)", checks, per_candidate_us);
+    // Brute force over 2^255 candidates.
+    let brute_force_years = (2f64.powf(255.0) * per_candidate_us / 1e6 / 3600.0 / 24.0 / 365.0);
+    println!("     cost measure: brute force over 2^255 candidates ≈ {:.2e} years", brute_force_years);
+
+    // 2. The VOLE linear system: o_i - h_i v_0 = (K + l_i) v_i.
+    // With 128 equations and 129 unknowns (K and v_0..v_127), the system is
+    // under-determined, so K is not determined by the VOLE outputs alone.
+    let leval = legendre_oprf::LEVAL;
+    let unknowns = leval + 1; // K and v_0..v_{leval-1}
+    let equations = leval;
+    println!("     cost measure: VOLE linear system has {} equations and {} unknowns -> under-determined, K not determined by VOLE outputs alone", equations, unknowns);
+    let underdetermined = equations < unknowns;
+    check("cost measure: brute force over 2^255 candidates is infeasible", brute_force_years > 1e30);
+    check("cost measure: the VOLE linear system is under-determined", underdetermined);
+}

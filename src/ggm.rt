@@ -351,3 +351,48 @@ pub fn receive(trees: usize, choices: &[bool], ots: &[Block], msg: &[[Block; 2]]
     }
     (leaves, points)
 }
+
+/// Scratch audit only: read the sender's per-session secret s.
+pub fn audit_s(st: &ExtSenderState) -> u128 {
+    st.s
+}
+
+/// Scratch audit only: a receiver whose column 0 uses a different choice
+/// vector from the rest, with x and t computed from the honest vector. Not a
+/// valid receiver; the sender should refuse it.
+pub fn audit_inconsistent_receiver(sid: &[u8; 32], req: &ot::Request, m: usize) -> Option<(ot::Response, ExtMessage)> {
+    let rows = m + KOS_EXTRA;
+    let col_len = rows / 8;
+    let mut seeds = Vec::with_capacity(BASE_OTS);
+    for _ in 0..BASE_OTS {
+        seeds.push([rng::bytes::<32>().to_vec(), rng::bytes::<32>().to_vec()]);
+    }
+    let resp = ot::sender_respond(&base_setup(sid), req, &seeds)?;
+    let mut r_bytes = vec![0u8; col_len];
+    rng::fill(&mut r_bytes);
+    let mut r_alt = vec![0u8; col_len];
+    rng::fill(&mut r_alt);
+    let mut t_cols = Vec::with_capacity(BASE_OTS);
+    let mut u = Vec::with_capacity(BASE_OTS);
+    for j in 0..BASE_OTS {
+        let t = prg_column(&seeds[j][0], j, col_len);
+        let g1 = prg_column(&seeds[j][1], j, col_len);
+        let rj = if j == 0 { &r_alt } else { &r_bytes };
+        let mut uj = vec![0u8; col_len];
+        for b in 0..col_len {
+            uj[b] = t[b] ^ g1[b] ^ rj[b];
+        }
+        t_cols.push(t);
+        u.push(uj);
+    }
+    let t_rows = rows_of(&t_cols, rows);
+    let chi = chis(sid, &u, rows);
+    let mut x = 0u128;
+    let mut t = 0u128;
+    for i in 0..rows {
+        let ri = (r_bytes[i / 8] >> (i % 8)) & 1;
+        x ^= chi[i] & (ri as u128).wrapping_neg();
+        t ^= gf_mul(t_rows[i], chi[i]);
+    }
+    Some((resp, ExtMessage { u, x, t }))
+}
