@@ -32,7 +32,8 @@
 //! protocol in this crate uses the garbled-circuit OPRF instead. Pool remains
 //! useful where clients are semi-honest, such as private set intersection.
 
-use crate::{keccak, ot, rng};
+use crate::wire::{Reader, Writer, tag};
+use crate::{keccak, ot, rng, zeroize};
 
 pub const N: usize = 482;
 pub const Q: u32 = 1 << 12;
@@ -43,6 +44,12 @@ pub const LIMBS: usize = 16;
 #[derive(Clone)]
 pub struct ServerKey {
     pub sk: Vec<bool>,
+}
+
+impl Drop for ServerKey {
+    fn drop(&mut self) {
+        zeroize::wipe(&mut self.sk);
+    }
 }
 
 impl ServerKey {
@@ -112,6 +119,25 @@ pub struct ServerPairing {
     ctr: u64,
 }
 
+impl Drop for ClientPairing {
+    fn drop(&mut self) {
+        for s in self.seeds.iter_mut() {
+            zeroize::wipe(&mut s[0]);
+            zeroize::wipe(&mut s[1]);
+        }
+        zeroize::wipe(&mut self.bbar);
+    }
+}
+
+impl Drop for ServerPairing {
+    fn drop(&mut self) {
+        zeroize::wipe(&mut self.b);
+        for s in self.seeds.iter_mut() {
+            zeroize::wipe(s);
+        }
+    }
+}
+
 /// Runs the N base OTs and the `bbar` message. Both roles are played here,
 /// with every message passing through the real OT code; the wire sizes are
 /// returned so callers can report them.
@@ -128,7 +154,7 @@ pub fn pair(key: &ServerKey) -> (ClientPairing, ServerPairing, usize) {
     let setup = ot::Setup::new();
     let (st, req) = ot::receiver_request(&setup, &b);
     let resp = ot::sender_respond(&setup, &req, &msgs).expect("valid OT request");
-    let wire = 64 + req.wire_len() + resp.wire_len() + N / 8 + 1;
+    let wire = 64 + req.to_bytes().len() + resp.to_bytes().len() + N / 8 + 1;
     let got = ot::receiver_finish(st, &resp).expect("valid OT response");
     let server_seeds: Vec<[u8; 32]> = got.iter().map(|g| g.as_slice().try_into().unwrap()).collect();
     let bbar: Vec<bool> = (0..N).map(|i| b[i] ^ key.sk[i]).collect();
@@ -165,7 +191,7 @@ pub fn preprocess() -> (ClientPre, ServerPre, usize) {
     let setup = ot::Setup::new();
     let (st, req) = ot::receiver_request(&setup, &choices);
     let resp = ot::sender_respond(&setup, &req, &key_msgs).expect("valid OT request");
-    let wire = 64 + req.wire_len() + resp.wire_len() + LIMBS * DELTA as usize;
+    let wire = 64 + req.to_bytes().len() + resp.to_bytes().len() + LIMBS * DELTA as usize;
     let keys = ot::receiver_finish(st, &resp).expect("valid OT response");
     let mut got = [0u8; LIMBS];
     for j in 0..LIMBS {
@@ -183,9 +209,41 @@ pub struct Request {
 }
 
 impl Request {
-    /// Packed size: 12 bits per element, 4 bits per correction, 8 for ctr.
-    pub fn wire_len(&self) -> usize {
-        8 + (self.e.len() * 12 + 7) / 8 + LIMBS / 2
+    /// `ctr`, then the elements packed at 12 bits, then the corrections
+    /// packed at 4 bits.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut packed = Vec::with_capacity(self.e.len() * 3 / 2 + 1);
+        for pair in self.e.chunks(2) {
+            let a = pair[0];
+            let b = if pair.len() == 2 { pair[1] } else { 0 };
+            packed.push(a as u8);
+            packed.push((a >> 8) as u8 | (b << 4) as u8);
+            packed.push((b >> 4) as u8);
+        }
+        let mut corr = [0u8; LIMBS / 2];
+        for j in 0..LIMBS / 2 {
+            corr[j] = self.bbar_prime[2 * j] | self.bbar_prime[2 * j + 1] << 4;
+        }
+        Writer::new(tag::POOL_REQUEST).u64(self.ctr).bytes(&packed).bytes(&corr).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Request> {
+        let mut r = Reader::new(b, tag::POOL_REQUEST)?;
+        let ctr = r.u64()?;
+        let packed = r.take(N * LIMBS * 3 / 2)?;
+        let corr = r.array::<{ LIMBS / 2 }>()?;
+        r.end()?;
+        let mut e = Vec::with_capacity(N * LIMBS);
+        for c in packed.chunks(3) {
+            e.push(c[0] as u32 | (c[1] as u32 & 15) << 8);
+            e.push((c[1] >> 4) as u32 | (c[2] as u32) << 4);
+        }
+        let mut bbar_prime = [0u8; LIMBS];
+        for j in 0..LIMBS / 2 {
+            bbar_prime[2 * j] = corr[j] & 15;
+            bbar_prime[2 * j + 1] = corr[j] >> 4;
+        }
+        Some(Request { ctr, e, bbar_prime })
     }
 }
 
@@ -194,14 +252,50 @@ pub struct Response {
 }
 
 impl Response {
-    pub fn wire_len(&self) -> usize {
-        LIMBS * DELTA as usize
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::POOL_RESPONSE);
+        for row in &self.y {
+            w.bytes(row);
+        }
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Response> {
+        let mut r = Reader::new(b, tag::POOL_RESPONSE)?;
+        let mut y = [[0u8; DELTA as usize]; LIMBS];
+        for row in y.iter_mut() {
+            *row = r.array()?;
+        }
+        r.end()?;
+        Some(Response { y })
     }
 }
 
 pub struct ClientState {
     c_sum: [u32; LIMBS],
     rprime: [u8; LIMBS],
+}
+
+impl Drop for ClientState {
+    fn drop(&mut self) {
+        zeroize::wipe(&mut self.c_sum);
+        zeroize::wipe(&mut self.rprime);
+    }
+}
+
+impl Drop for ClientPre {
+    fn drop(&mut self) {
+        zeroize::wipe(&mut self.bprime);
+        zeroize::wipe(&mut self.rprime);
+    }
+}
+
+impl Drop for ServerPre {
+    fn drop(&mut self) {
+        for row in self.rprime.iter_mut() {
+            zeroize::wipe(row);
+        }
+    }
 }
 
 pub fn request(pairing: &mut ClientPairing, pre: ClientPre, t: &[u8], x: &[u8]) -> (ClientState, Request) {

@@ -6,6 +6,7 @@
 
 use crate::keccak::{self, Sponge};
 use crate::rng;
+use crate::zeroize::wipe;
 use std::hint::black_box;
 
 pub const EK_LEN: usize = 1184;
@@ -61,20 +62,18 @@ fn reduce(a: u32) -> u32 {
     reduce_once(a - quotient * Q)
 }
 
-fn add(a: &Poly, b: &Poly) -> Poly {
-    let mut r = ZERO;
+/// Sets `a` to `a + b`.
+fn add(a: &mut Poly, b: &Poly) {
     for i in 0..256 {
-        r[i] = reduce_once(a[i] + b[i]);
+        a[i] = reduce_once(a[i] + b[i]);
     }
-    r
 }
 
-fn sub(a: &Poly, b: &Poly) -> Poly {
-    let mut r = ZERO;
+/// Sets `a` to `a - b`.
+fn sub(a: &mut Poly, b: &Poly) {
     for i in 0..256 {
-        r[i] = reduce_once(a[i] + Q - b[i]);
+        a[i] = reduce_once(a[i] + Q - b[i]);
     }
-    r
 }
 
 fn ntt(f: &mut Poly) {
@@ -120,9 +119,8 @@ fn inverse_ntt(f: &mut Poly) {
     }
 }
 
-/// The inner product of two vectors in the NTT domain.
-fn dot(a: &PolyVec, b: &PolyVec) -> Poly {
-    let mut r = ZERO;
+/// Sets `r` to the inner product of two vectors in the NTT domain.
+fn dot(a: &PolyVec, b: &PolyVec, r: &mut Poly) {
     for i in 0..128 {
         let gamma = GAMMAS[i];
         let mut even = 0u32;
@@ -136,7 +134,6 @@ fn dot(a: &PolyVec, b: &PolyVec) -> Poly {
         r[2 * i] = reduce(even);
         r[2 * i + 1] = reduce(odd);
     }
-    r
 }
 
 /// Packs the low `d` bits of each coefficient into `out`, of `32 * d` bytes.
@@ -156,8 +153,7 @@ fn encode(f: &Poly, d: usize, out: &mut [u8]) {
     }
 }
 
-fn decode(data: &[u8], d: usize) -> Poly {
-    let mut f = ZERO;
+fn decode(data: &[u8], d: usize, f: &mut Poly) {
     let mut acc = 0u32;
     let mut bits = 0;
     let mut n = 0;
@@ -171,26 +167,21 @@ fn decode(data: &[u8], d: usize) -> Poly {
         acc >>= d;
         bits -= d;
     }
-    f
 }
 
-/// `round(2^d * x / Q) mod 2^d`. The multiplication gives the exact quotient
-/// for the numerators that occur, which are below `2^23`.
-fn compress(f: &Poly, d: usize) -> Poly {
-    let mut r = ZERO;
-    for i in 0..256 {
-        let numerator = ((f[i] << d) + Q / 2) as u64;
-        r[i] = ((numerator * 20642679) >> 36) as u32 & ((1u32 << d) - 1);
+/// Sets each `x` to `round(2^d * x / Q) mod 2^d`. The multiplication gives the exact
+/// quotient for the numerators that occur, which are below `2^23`.
+fn compress(f: &mut Poly, d: usize) {
+    for x in f.iter_mut() {
+        let numerator = ((*x << d) + Q / 2) as u64;
+        *x = ((numerator * 20642679) >> 36) as u32 & ((1u32 << d) - 1);
     }
-    r
 }
 
-fn decompress(f: &Poly, d: usize) -> Poly {
-    let mut r = ZERO;
-    for i in 0..256 {
-        r[i] = (f[i] * Q + (1u32 << (d - 1))) >> d;
+fn decompress(f: &mut Poly, d: usize) {
+    for x in f.iter_mut() {
+        *x = (*x * Q + (1u32 << (d - 1))) >> d;
     }
-    r
 }
 
 /// Uniform coefficients, by rejection from the bytes that `next_block` gives.
@@ -232,27 +223,24 @@ fn matrix_row(rho: &[u8; 32], i: usize, transpose: bool) -> PolyVec {
 }
 
 /// The centered binomial distribution with eta = 2, from `PRF(seed, nonce)`.
-fn sample_noise(seed: &[u8; 32], nonce: usize) -> Poly {
+fn sample_noise(seed: &[u8; 32], nonce: usize, f: &mut Poly) {
     let mut prf = Sponge::shake256();
     prf.absorb(seed);
     prf.absorb(&[nonce as u8]);
     let mut bytes = [0u8; 128];
     prf.squeeze(&mut bytes);
-    let mut f = ZERO;
     for i in 0..256 {
         let b = (bytes[i / 2] >> (4 * (i % 2))) as u32;
         f[i] = reduce_once((b & 1) + (b >> 1 & 1) + Q - (b >> 2 & 1) - (b >> 3 & 1));
     }
-    f
+    wipe(&mut bytes);
 }
 
-fn sample_noise_ntt(seed: &[u8; 32], first_nonce: usize) -> PolyVec {
-    let mut v = [ZERO; K];
+fn sample_noise_ntt(seed: &[u8; 32], first_nonce: usize, v: &mut PolyVec) {
     for i in 0..K {
-        v[i] = sample_noise(seed, first_nonce + i);
+        sample_noise(seed, first_nonce + i, &mut v[i]);
         ntt(&mut v[i]);
     }
-    v
 }
 
 fn encode_vec(v: &PolyVec, out: &mut [u8]) {
@@ -261,12 +249,16 @@ fn encode_vec(v: &PolyVec, out: &mut [u8]) {
     }
 }
 
-fn decode_vec(data: &[u8]) -> PolyVec {
-    let mut v = [ZERO; K];
+fn decode_vec(data: &[u8], v: &mut PolyVec) {
     for i in 0..K {
-        v[i] = decode(&data[POLY_LEN * i..POLY_LEN * (i + 1)], 12);
+        decode(&data[POLY_LEN * i..POLY_LEN * (i + 1)], 12, &mut v[i]);
     }
-    v
+}
+
+fn wipe_vec(v: &mut PolyVec) {
+    for f in v.iter_mut() {
+        wipe(f);
+    }
 }
 
 fn array32(data: &[u8]) -> [u8; 32] {
@@ -275,70 +267,102 @@ fn array32(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// `G(a || b)`, split in half.
-fn hash_g(a: &[u8], b: &[u8]) -> ([u8; 32], [u8; 32]) {
+/// Sets `x || y` to `G(a || b)`.
+fn hash_g(a: &[u8], b: &[u8], x: &mut [u8; 32], y: &mut [u8; 32]) {
     let mut g = Sponge::sha3_512();
     g.absorb(a);
     g.absorb(b);
-    let mut out = [0u8; 64];
-    g.squeeze(&mut out);
-    (array32(&out[..32]), array32(&out[32..]))
+    g.squeeze(x);
+    g.squeeze(y);
 }
 
 /// K-PKE.Encrypt, for a key whose coefficients are reduced.
-fn encrypt(ek: &[u8; EK_LEN], m: &[u8; 32], r: &[u8; 32]) -> [u8; CT_LEN] {
-    let t = decode_vec(&ek[..T_LEN]);
+fn encrypt(ek: &[u8; EK_LEN], m: &[u8; 32], r: &[u8; 32], ct: &mut [u8; CT_LEN]) {
+    let mut t = [ZERO; K];
+    decode_vec(&ek[..T_LEN], &mut t);
     let rho = ek_rho(ek);
-    let y = sample_noise_ntt(r, 0);
-    let mut ct = [0u8; CT_LEN];
+    let mut y = [ZERO; K];
+    sample_noise_ntt(r, 0, &mut y);
+    let mut f = ZERO;
+    let mut noise = ZERO;
     for i in 0..K {
-        let mut u = dot(&matrix_row(&rho, i, true), &y);
-        inverse_ntt(&mut u);
-        let u = add(&u, &sample_noise(r, K + i));
-        encode(&compress(&u, DU), DU, &mut ct[32 * DU * i..32 * DU * (i + 1)]);
+        dot(&matrix_row(&rho, i, true), &y, &mut f);
+        inverse_ntt(&mut f);
+        sample_noise(r, K + i, &mut noise);
+        add(&mut f, &noise);
+        compress(&mut f, DU);
+        encode(&f, DU, &mut ct[32 * DU * i..32 * DU * (i + 1)]);
     }
-    let mut v = dot(&t, &y);
-    inverse_ntt(&mut v);
-    let message = decompress(&decode(m, 1), 1);
-    let v = add(&add(&v, &sample_noise(r, 2 * K)), &message);
-    encode(&compress(&v, DV), DV, &mut ct[U_LEN..]);
-    ct
+    dot(&t, &y, &mut f);
+    inverse_ntt(&mut f);
+    sample_noise(r, 2 * K, &mut noise);
+    add(&mut f, &noise);
+    let mut message = ZERO;
+    decode(m, 1, &mut message);
+    decompress(&mut message, 1);
+    add(&mut f, &message);
+    compress(&mut f, DV);
+    encode(&f, DV, &mut ct[U_LEN..]);
+    wipe_vec(&mut y);
+    wipe(&mut f);
+    wipe(&mut noise);
+    wipe(&mut message);
 }
 
 /// K-PKE.Decrypt.
-fn decrypt(dk: &[u8; DK_LEN], ct: &[u8; CT_LEN]) -> [u8; 32] {
-    let s = decode_vec(&dk[..T_LEN]);
+fn decrypt(dk: &[u8; DK_LEN], ct: &[u8; CT_LEN], m: &mut [u8; 32]) {
     let mut u = [ZERO; K];
     for i in 0..K {
-        u[i] = decompress(&decode(&ct[32 * DU * i..32 * DU * (i + 1)], DU), DU);
+        decode(&ct[32 * DU * i..32 * DU * (i + 1)], DU, &mut u[i]);
+        decompress(&mut u[i], DU);
         ntt(&mut u[i]);
     }
-    let v = decompress(&decode(&ct[U_LEN..], DV), DV);
-    let mut noise = dot(&s, &u);
+    let mut s = [ZERO; K];
+    decode_vec(&dk[..T_LEN], &mut s);
+    let mut noise = ZERO;
+    dot(&s, &u, &mut noise);
     inverse_ntt(&mut noise);
-    let mut m = [0u8; 32];
-    encode(&compress(&sub(&v, &noise), 1), 1, &mut m);
-    m
+    let mut f = ZERO;
+    decode(&ct[U_LEN..], DV, &mut f);
+    decompress(&mut f, DV);
+    sub(&mut f, &noise);
+    compress(&mut f, 1);
+    encode(&f, 1, m);
+    wipe_vec(&mut s);
+    wipe(&mut noise);
+    wipe(&mut f);
 }
 
 /// ML-KEM.KeyGen_internal: the encapsulation key and the decapsulation key.
 pub fn keygen_from_seed(d: &[u8; 32], z: &[u8; 32]) -> ([u8; EK_LEN], [u8; DK_LEN]) {
-    let (rho, sigma) = hash_g(d, &[K as u8]);
-    keygen_with_rho(&sigma, &rho, z)
+    let mut rho = [0u8; 32];
+    let mut sigma = [0u8; 32];
+    hash_g(d, &[K as u8], &mut rho, &mut sigma);
+    let keys = keygen_with_rho(&sigma, &rho, z);
+    wipe(&mut sigma);
+    keys
 }
 
 pub fn keygen() -> ([u8; EK_LEN], [u8; DK_LEN]) {
-    keygen_from_seed(&rng::bytes(), &rng::bytes())
+    let mut d: [u8; 32] = rng::bytes();
+    let mut z: [u8; 32] = rng::bytes();
+    let keys = keygen_from_seed(&d, &z);
+    wipe(&mut d);
+    wipe(&mut z);
+    keys
 }
 
 /// ML-KEM.KeyGen_internal with the matrix seed `rho` and the noise seed `sigma`
 /// given, instead of derived from `d`.
 pub fn keygen_with_rho(sigma: &[u8; 32], rho: &[u8; 32], z: &[u8; 32]) -> ([u8; EK_LEN], [u8; DK_LEN]) {
-    let s = sample_noise_ntt(sigma, 0);
-    let e = sample_noise_ntt(sigma, K);
+    let mut s = [ZERO; K];
+    sample_noise_ntt(sigma, 0, &mut s);
+    let mut e = [ZERO; K];
+    sample_noise_ntt(sigma, K, &mut e);
     let mut t = [ZERO; K];
     for i in 0..K {
-        t[i] = add(&dot(&matrix_row(rho, i, false), &s), &e[i]);
+        dot(&matrix_row(rho, i, false), &s, &mut t[i]);
+        add(&mut t[i], &e[i]);
     }
     let ek = ek_encode(&t, rho);
     let mut dk = [0u8; DK_LEN];
@@ -346,12 +370,16 @@ pub fn keygen_with_rho(sigma: &[u8; 32], rho: &[u8; 32], z: &[u8; 32]) -> ([u8; 
     dk[T_LEN..T_LEN + EK_LEN].copy_from_slice(&ek);
     dk[DK_LEN - 64..DK_LEN - 32].copy_from_slice(&keccak::sha3_256(&ek));
     dk[DK_LEN - 32..].copy_from_slice(z);
+    wipe_vec(&mut s);
+    wipe_vec(&mut e);
     (ek, dk)
 }
 
 /// FIPS 203's modulus check: whether each coefficient of `ek` is below `Q`.
 pub fn ek_is_valid(ek: &[u8; EK_LEN]) -> bool {
-    for f in &decode_vec(&ek[..T_LEN]) {
+    let mut t = [ZERO; K];
+    decode_vec(&ek[..T_LEN], &mut t);
+    for f in &t {
         for &c in f {
             if c >= Q {
                 return false;
@@ -365,8 +393,13 @@ pub fn ek_is_valid(ek: &[u8; EK_LEN]) -> bool {
 /// fails the modulus check.
 pub fn encaps_from_seed(ek: &[u8; EK_LEN], m: &[u8; 32]) -> ([u8; CT_LEN], [u8; 32]) {
     assert!(ek_is_valid(ek));
-    let (key, r) = hash_g(m, &keccak::sha3_256(ek));
-    (encrypt(ek, m, &r), key)
+    let mut key = [0u8; 32];
+    let mut r = [0u8; 32];
+    hash_g(m, &keccak::sha3_256(ek), &mut key, &mut r);
+    let mut ct = [0u8; CT_LEN];
+    encrypt(ek, m, &r, &mut ct);
+    wipe(&mut r);
+    (ct, key)
 }
 
 /// `None` if `ek` fails the modulus check.
@@ -374,7 +407,10 @@ pub fn encaps(ek: &[u8; EK_LEN]) -> Option<([u8; CT_LEN], [u8; 32])> {
     if !ek_is_valid(ek) {
         return None;
     }
-    Some(encaps_from_seed(ek, &rng::bytes()))
+    let mut m: [u8; 32] = rng::bytes();
+    let result = encaps_from_seed(ek, &m);
+    wipe(&mut m);
+    Some(result)
 }
 
 /// ML-KEM.Decaps_internal. A ciphertext that does not re-encrypt to itself gives
@@ -382,15 +418,19 @@ pub fn encaps(ek: &[u8; EK_LEN]) -> Option<([u8; CT_LEN], [u8; 32])> {
 pub fn decaps(dk: &[u8; DK_LEN], ct: &[u8; CT_LEN]) -> [u8; 32] {
     let mut ek = [0u8; EK_LEN];
     ek.copy_from_slice(&dk[T_LEN..T_LEN + EK_LEN]);
-    let m = decrypt(dk, ct);
-    let (key, r) = hash_g(&m, &dk[DK_LEN - 64..DK_LEN - 32]);
+    let mut m = [0u8; 32];
+    decrypt(dk, ct, &mut m);
+    let mut key = [0u8; 32];
+    let mut r = [0u8; 32];
+    hash_g(&m, &dk[DK_LEN - 64..DK_LEN - 32], &mut key, &mut r);
     let mut out = [0u8; 32];
     let mut j = Sponge::shake256();
     j.absorb(&dk[DK_LEN - 32..]);
     j.absorb(ct);
     j.squeeze(&mut out);
 
-    let expected = encrypt(&ek, &m, &r);
+    let mut expected = [0u8; CT_LEN];
+    encrypt(&ek, &m, &r, &mut expected);
     let mut diff = 0u8;
     for i in 0..CT_LEN {
         diff |= ct[i] ^ expected[i];
@@ -399,6 +439,11 @@ pub fn decaps(dk: &[u8; DK_LEN], ct: &[u8; CT_LEN]) -> [u8; 32] {
     let same = black_box(((diff as u32).wrapping_sub(1) >> 8) as u8);
     for i in 0..32 {
         out[i] ^= same & (out[i] ^ key[i]);
+    }
+    // Whether `ct` was rejected is secret, and `expected` would tell.
+    wipe(&mut expected);
+    for secret in [&mut m, &mut key, &mut r] {
+        wipe(secret);
     }
     out
 }
@@ -436,14 +481,16 @@ pub fn ek_random(rho: &[u8; 32]) -> [u8; EK_LEN] {
     ek_encode(&t, rho)
 }
 
-fn ek_combine(a: &[u8; EK_LEN], b: &[u8; EK_LEN], op: fn(&Poly, &Poly) -> Poly) -> [u8; EK_LEN] {
+fn ek_combine(a: &[u8; EK_LEN], b: &[u8; EK_LEN], op: fn(&mut Poly, &Poly)) -> [u8; EK_LEN] {
     assert!(ek_is_valid(a) && ek_is_valid(b));
     let rho = ek_rho(a);
     assert!(rho == ek_rho(b));
-    let (x, y) = (decode_vec(&a[..T_LEN]), decode_vec(&b[..T_LEN]));
     let mut t = [ZERO; K];
+    let mut u = [ZERO; K];
+    decode_vec(&a[..T_LEN], &mut t);
+    decode_vec(&b[..T_LEN], &mut u);
     for i in 0..K {
-        t[i] = op(&x[i], &y[i]);
+        op(&mut t[i], &u[i]);
     }
     ek_encode(&t, &rho)
 }

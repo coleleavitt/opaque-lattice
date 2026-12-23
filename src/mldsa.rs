@@ -5,6 +5,7 @@
 
 use crate::keccak::{Sponge, shake256};
 use crate::rng;
+use crate::zeroize::wipe;
 
 pub const PK_LEN: usize = 1952;
 pub const SK_LEN: usize = 4032;
@@ -22,6 +23,9 @@ const GAMMA1: i32 = 524288;
 const GAMMA2: i32 = 261888;
 const OMEGA: usize = 55;
 const C_TILDE_LEN: usize = 48;
+
+/// How many bytes of the commitment hash choose the challenge polynomial.
+const BALL_SEED_LEN: usize = C_TILDE_LEN;
 
 const T1_LEN: usize = 320;
 const T0_LEN: usize = 416;
@@ -140,14 +144,18 @@ fn inverse_ntt(p: &mut Poly) {
     }
 }
 
-/// `c * p` for `c` and `p` in the NTT domain; the product is not.
-fn product(c: &Poly, p: &Poly) -> Poly {
-    let mut out = ZERO;
+/// Sets `out` to `c * p`, for `c` and `p` in the NTT domain; the product is not.
+fn product(c: &Poly, p: &Poly, out: &mut Poly) {
     for i in 0..N {
         out[i] = mul(c[i], p[i]);
     }
-    inverse_ntt(&mut out);
-    out
+    inverse_ntt(out);
+}
+
+fn wipe_all(polys: &mut [Poly]) {
+    for p in polys.iter_mut() {
+        wipe(p);
+    }
 }
 
 /// Row `r` of `A * v` in the NTT domain, with reduced coefficients.
@@ -251,6 +259,7 @@ fn pack_below(p: &Poly, top: i32, bits: u32, out: &mut [u8]) {
         shifted[i] = top - p[i];
     }
     pack(&shifted, bits, out);
+    wipe(&mut shifted);
 }
 
 fn unpack_below(data: &[u8], top: i32, bits: u32) -> Poly {
@@ -347,6 +356,7 @@ fn sample_eta(seed: &[u8], nonce: usize) -> Poly {
                 n += 1;
             }
         }
+        wipe(&mut b);
     }
     p
 }
@@ -357,7 +367,9 @@ fn sample_mask(seed: &[u8; 64], nonce: usize) -> Poly {
     xof.absorb(&[nonce as u8, (nonce >> 8) as u8]);
     let mut buf = [0u8; Z_LEN];
     xof.squeeze(&mut buf);
-    unpack_below(&buf, GAMMA1, 20)
+    let y = unpack_below(&buf, GAMMA1, 20);
+    wipe(&mut buf);
+    y
 }
 
 fn sample_in_ball(c_tilde: &[u8]) -> Poly {
@@ -418,7 +430,11 @@ fn with_context(msg: &[u8], ctx: &[u8]) -> Vec<u8> {
 
 /// ML-DSA.KeyGen_internal: the public and the secret key.
 pub fn keygen_from_seed(xi: &[u8; 32]) -> ([u8; PK_LEN], [u8; SK_LEN]) {
-    let seeds: [u8; 128] = hash(&[xi, &[K as u8, L as u8]]);
+    expand_keys(hash(&[xi, &[K as u8, L as u8]]))
+}
+
+/// The keys for the hashed seed `rho | rho' | K`.
+fn expand_keys(mut seeds: [u8; 128]) -> ([u8; PK_LEN], [u8; SK_LEN]) {
     let rho = &seeds[..32];
     let rho_prime = &seeds[32..96];
 
@@ -441,7 +457,7 @@ pub fn keygen_from_seed(xi: &[u8; 32]) -> ([u8; PK_LEN], [u8; SK_LEN]) {
         ntt(&mut s1[s]);
     }
     for r in 0..K {
-        let s2 = sample_eta(rho_prime, L + r);
+        let mut s2 = sample_eta(rho_prime, L + r);
         pack_below(&s2, ETA, 4, &mut sk[at + r * ETA_LEN..at + (r + 1) * ETA_LEN]);
 
         let mut t1 = row_product(&a[r], &s1);
@@ -453,17 +469,28 @@ pub fn keygen_from_seed(xi: &[u8; 32]) -> ([u8; PK_LEN], [u8; SK_LEN]) {
         pack(&t1, 10, &mut pk[32 + r * T1_LEN..32 + (r + 1) * T1_LEN]);
         let t0_at = at + K * ETA_LEN + r * T0_LEN;
         pack_below(&t0, 4096, 13, &mut sk[t0_at..t0_at + T0_LEN]);
+        wipe(&mut s2);
+        wipe(&mut t0);
     }
+    wipe_all(&mut s1);
+    wipe(&mut seeds);
     shake256(&pk, &mut sk[64..128]);
     (pk, sk)
 }
 
 pub fn keygen() -> ([u8; PK_LEN], [u8; SK_LEN]) {
-    keygen_from_seed(&rng::bytes())
+    let mut xi = rng::bytes();
+    let keys = keygen_from_seed(&xi);
+    wipe(&mut xi);
+    keys
 }
 
 /// ML-DSA.Sign_internal. `m_prime` is hashed as it is, with no context.
 pub fn sign_internal(sk: &[u8; SK_LEN], m_prime: &[u8], rnd: &[u8; 32]) -> [u8; SIG_LEN] {
+    sign_with(sk, m_prime, rnd, BALL_SEED_LEN)
+}
+
+fn sign_with(sk: &[u8; SK_LEN], m_prime: &[u8], rnd: &[u8; 32], ball_seed_len: usize) -> [u8; SIG_LEN] {
     let mut s1 = [ZERO; L];
     let mut s2 = [ZERO; K];
     let mut t0 = [ZERO; K];
@@ -485,12 +512,15 @@ pub fn sign_internal(sk: &[u8; SK_LEN], m_prime: &[u8], rnd: &[u8; 32]) -> [u8; 
     }
     let a = expand_a(&sk[..32]);
     let mu: [u8; 64] = hash(&[&sk[64..128], m_prime]);
-    let mask_seed: [u8; 64] = hash(&[&sk[32..64], rnd, &mu]);
+    let mut mask_seed: [u8; 64] = hash(&[&sk[32..64], rnd, &mu]);
 
+    let mut y = [ZERO; L];
+    let mut y_hat = [ZERO; L];
+    let mut w1 = [ZERO; K];
+    let mut w0 = [ZERO; K];
+    let mut secret_product = ZERO;
     let mut nonce = 0;
     loop {
-        let mut y = [ZERO; L];
-        let mut y_hat = [ZERO; L];
         for s in 0..L {
             y[s] = sample_mask(&mask_seed, nonce + s);
             y_hat[s] = y[s];
@@ -498,8 +528,6 @@ pub fn sign_internal(sk: &[u8; SK_LEN], m_prime: &[u8], rnd: &[u8; 32]) -> [u8; 
         }
         nonce += L;
 
-        let mut w1 = [ZERO; K];
-        let mut w0 = [ZERO; K];
         for r in 0..K {
             let mut w = row_product(&a[r], &y_hat);
             inverse_ntt(&mut w);
@@ -508,7 +536,7 @@ pub fn sign_internal(sk: &[u8; SK_LEN], m_prime: &[u8], rnd: &[u8; 32]) -> [u8; 
             }
         }
         let c_tilde = challenge(&mu, &w1);
-        let mut c = sample_in_ball(&c_tilde);
+        let mut c = sample_in_ball(&c_tilde[..ball_seed_len]);
         ntt(&mut c);
 
         // Only whether an attempt is rejected may show, so each check runs in
@@ -516,9 +544,9 @@ pub fn sign_internal(sk: &[u8; SK_LEN], m_prime: &[u8], rnd: &[u8; 32]) -> [u8; 
         let mut z = [ZERO; L];
         let mut ok = true;
         for s in 0..L {
-            let cs1 = product(&c, &s1[s]);
+            product(&c, &s1[s], &mut secret_product);
             for i in 0..N {
-                z[s][i] = reduce(y[s][i] + cs1[i]);
+                z[s][i] = reduce(y[s][i] + secret_product[i]);
             }
             ok &= within(&z[s], GAMMA1 - BETA);
         }
@@ -526,9 +554,9 @@ pub fn sign_internal(sk: &[u8; SK_LEN], m_prime: &[u8], rnd: &[u8; 32]) -> [u8; 
             continue;
         }
         for r in 0..K {
-            let cs2 = product(&c, &s2[r]);
+            product(&c, &s2[r], &mut secret_product);
             for i in 0..N {
-                w0[r][i] = reduce(w0[r][i] - cs2[i]);
+                w0[r][i] = reduce(w0[r][i] - secret_product[i]);
             }
             ok &= within(&w0[r], GAMMA2 - BETA);
         }
@@ -538,13 +566,13 @@ pub fn sign_internal(sk: &[u8; SK_LEN], m_prime: &[u8], rnd: &[u8; 32]) -> [u8; 
         let mut h = [ZERO; K];
         let mut ones = 0;
         for r in 0..K {
-            let mut ct0 = product(&c, &t0[r]);
+            product(&c, &t0[r], &mut secret_product);
             for i in 0..N {
-                ct0[i] = reduce(ct0[i]);
-                h[r][i] = make_hint(w0[r][i] + ct0[i], w1[r][i]);
+                secret_product[i] = reduce(secret_product[i]);
+                h[r][i] = make_hint(w0[r][i] + secret_product[i], w1[r][i]);
                 ones += h[r][i];
             }
-            ok &= within(&ct0, GAMMA2);
+            ok &= within(&secret_product, GAMMA2);
         }
         if !ok || ones > OMEGA as i32 {
             continue;
@@ -557,6 +585,15 @@ pub fn sign_internal(sk: &[u8; SK_LEN], m_prime: &[u8], rnd: &[u8; 32]) -> [u8; 
             pack_below(&z[s], GAMMA1, 20, &mut sig[z_at..z_at + Z_LEN]);
         }
         pack_hint(&h, &mut sig[HINT_START..]);
+
+        wipe_all(&mut s1);
+        wipe_all(&mut s2);
+        wipe_all(&mut t0);
+        wipe_all(&mut y);
+        wipe_all(&mut y_hat);
+        wipe_all(&mut w0);
+        wipe(&mut secret_product);
+        wipe(&mut mask_seed);
         return sig;
     }
 }
@@ -575,6 +612,10 @@ pub fn sign_deterministic(sk: &[u8; SK_LEN], msg: &[u8], ctx: &[u8]) -> [u8; SIG
 
 /// ML-DSA.Verify_internal. `m_prime` is hashed as it is, with no context.
 pub fn verify_internal(pk: &[u8; PK_LEN], m_prime: &[u8], sig: &[u8; SIG_LEN]) -> bool {
+    verify_with(pk, m_prime, sig, BALL_SEED_LEN)
+}
+
+fn verify_with(pk: &[u8; PK_LEN], m_prime: &[u8], sig: &[u8; SIG_LEN], ball_seed_len: usize) -> bool {
     let c_tilde = &sig[..C_TILDE_LEN];
     let h = match unpack_hint(&sig[HINT_START..]) {
         Some(h) => h,
@@ -593,7 +634,7 @@ pub fn verify_internal(pk: &[u8; PK_LEN], m_prime: &[u8], sig: &[u8; SIG_LEN]) -
     let a = expand_a(&pk[..32]);
     let tr: [u8; 64] = hash(&[pk]);
     let mu: [u8; 64] = hash(&[&tr, m_prime]);
-    let mut c = sample_in_ball(c_tilde);
+    let mut c = sample_in_ball(&c_tilde[..ball_seed_len]);
     ntt(&mut c);
 
     let mut w1 = [ZERO; K];
@@ -617,4 +658,30 @@ pub fn verify_internal(pk: &[u8; PK_LEN], m_prime: &[u8], sig: &[u8; SIG_LEN]) -
 
 pub fn verify(pk: &[u8; PK_LEN], msg: &[u8], ctx: &[u8], sig: &[u8; SIG_LEN]) -> bool {
     ctx.len() <= 255 && verify_internal(pk, &with_context(msg, ctx), sig)
+}
+
+/// Dilithium3 as in the `pqcrypto-dilithium` crate, version 0.5: a draft of
+/// ML-DSA-65 whose keys and signatures have the same sizes and encodings but
+/// do not verify under the final standard, nor the other way round. For data
+/// made by the Rust version of this crate; new keys should be ML-DSA-65.
+///
+/// It differs in that key generation hashes the seed alone, the message has no
+/// context prefix, and only 32 bytes of the commitment hash choose the
+/// challenge. Its signing is deterministic.
+pub mod legacy {
+    use super::{PK_LEN, SIG_LEN, SK_LEN, expand_keys, hash, sign_with, verify_with};
+
+    const BALL_SEED_LEN: usize = 32;
+
+    pub fn keygen_from_seed(seed: &[u8; 32]) -> ([u8; PK_LEN], [u8; SK_LEN]) {
+        expand_keys(hash(&[seed]))
+    }
+
+    pub fn sign(sk: &[u8; SK_LEN], msg: &[u8]) -> [u8; SIG_LEN] {
+        sign_with(sk, msg, &[0u8; 32], BALL_SEED_LEN)
+    }
+
+    pub fn verify(pk: &[u8; PK_LEN], msg: &[u8], sig: &[u8; SIG_LEN]) -> bool {
+        verify_with(pk, msg, sig, BALL_SEED_LEN)
+    }
 }

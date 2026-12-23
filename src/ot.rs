@@ -14,7 +14,8 @@
 //! cannot choose the matrix. `H` binds the session id and the OT's index, so
 //! keys cannot be moved between instances.
 
-use crate::{keccak, mlkem, rng};
+use crate::wire::{Reader, Writer, tag};
+use crate::{keccak, mlkem, rng, zeroize};
 use mlkem::{CT_LEN, DK_LEN, EK_LEN};
 
 #[derive(Clone)]
@@ -44,19 +45,58 @@ pub struct ReceiverState {
     sid: [u8; 32],
 }
 
+impl Drop for ReceiverState {
+    fn drop(&mut self) {
+        zeroize::wipe(&mut self.choices);
+        for dk in self.dks.iter_mut() {
+            zeroize::wipe(dk);
+        }
+    }
+}
+
 impl Request {
-    pub fn wire_len(&self) -> usize {
-        self.keys.len() * 2 * EK_LEN
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::OT_REQUEST);
+        w.u32(self.keys.len() as u32);
+        for k in &self.keys {
+            w.bytes(&k[0]).bytes(&k[1]);
+        }
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Request> {
+        let mut r = Reader::new(b, tag::OT_REQUEST)?;
+        let n = r.count(2 * EK_LEN)?;
+        let mut keys = Vec::with_capacity(n);
+        for _ in 0..n {
+            keys.push([r.array()?, r.array()?]);
+        }
+        r.end()?;
+        Some(Request { keys })
     }
 }
 
 impl Response {
-    pub fn wire_len(&self) -> usize {
-        let mut n = self.cts.len() * 2 * CT_LEN;
-        for p in &self.pads {
-            n += p[0].len() + p[1].len();
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::OT_RESPONSE);
+        w.u32(self.cts.len() as u32);
+        for i in 0..self.cts.len() {
+            w.bytes(&self.cts[i][0]).bytes(&self.cts[i][1]).var(&self.pads[i][0]).var(&self.pads[i][1]);
         }
-        n
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Response> {
+        let mut r = Reader::new(b, tag::OT_RESPONSE)?;
+        let n = r.count(2 * CT_LEN + 8)?;
+        let mut cts = Vec::with_capacity(n);
+        let mut pads = Vec::with_capacity(n);
+        for _ in 0..n {
+            cts.push([r.array()?, r.array()?]);
+            pads.push([r.var()?.to_vec(), r.var()?.to_vec()]);
+        }
+        r.end()?;
+        Some(Response { cts, pads })
     }
 }
 
@@ -81,6 +121,12 @@ fn pad(sid: &[u8; 32], index: usize, j: u8, ss: &[u8; 32], ct: &[u8; CT_LEN], le
     out
 }
 
+/// `a` if `bit`, else `b`, by masking: no branch or index on `bit`.
+fn select(bit: bool, a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mask = (bit as u8).wrapping_neg();
+    a.iter().zip(b.iter()).map(|(x, y)| (x & mask) | (y & !mask)).collect()
+}
+
 pub fn receiver_request(setup: &Setup, choices: &[bool]) -> (ReceiverState, Request) {
     let mut keys = Vec::with_capacity(choices.len());
     let mut dks = Vec::with_capacity(choices.len());
@@ -88,7 +134,9 @@ pub fn receiver_request(setup: &Setup, choices: &[bool]) -> (ReceiverState, Requ
         let (pk, dk) = mlkem::keygen_with_rho(&rng::bytes(), &setup.rho, &rng::bytes());
         let other = mlkem::ek_random(&setup.rho);
         let mine = mlkem::ek_sub(&pk, &hash_key(&setup.sid, i, &other, &setup.rho));
-        keys.push(if b { [other, mine] } else { [mine, other] });
+        let first: [u8; EK_LEN] = select(b, &other, &mine).try_into().unwrap();
+        let second: [u8; EK_LEN] = select(b, &mine, &other).try_into().unwrap();
+        keys.push([first, second]);
         dks.push(dk);
     }
     (ReceiverState { choices: choices.to_vec(), dks, sid: setup.sid }, Request { keys })
@@ -129,12 +177,16 @@ pub fn receiver_finish(state: ReceiverState, resp: &Response) -> Option<Vec<Vec<
     }
     let mut out = Vec::with_capacity(state.choices.len());
     for i in 0..state.choices.len() {
-        let j = state.choices[i] as usize;
-        let ct = &resp.cts[i][j];
-        let ss = mlkem::decaps(&state.dks[i], ct);
-        let mut m = pad(&state.sid, i, j as u8, &ss, ct, resp.pads[i][j].len());
+        if resp.pads[i][0].len() != resp.pads[i][1].len() {
+            return None;
+        }
+        let b = state.choices[i];
+        let ct: [u8; CT_LEN] = select(b, &resp.cts[i][1], &resp.cts[i][0]).try_into().unwrap();
+        let padded = select(b, &resp.pads[i][1], &resp.pads[i][0]);
+        let ss = zeroize::Secret(mlkem::decaps(&state.dks[i], &ct));
+        let mut m = pad(&state.sid, i, b as u8, &ss, &ct, padded.len());
         for k in 0..m.len() {
-            m[k] ^= resp.pads[i][j][k];
+            m[k] ^= padded[k];
         }
         out.push(m);
     }

@@ -1,5 +1,7 @@
 //! Unkeyed BLAKE2b with an output of 1 to 64 bytes (RFC 7693).
 
+use crate::zeroize::wipe;
+
 const IV: [u64; 8] = [
     0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
     0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
@@ -77,6 +79,8 @@ impl Blake2b {
         for i in 0..8 {
             self.h[i] ^= v[i] ^ v[i + 8];
         }
+        wipe(&mut m);
+        wipe(&mut v);
     }
 
     pub fn update(&mut self, data: &[u8]) {
@@ -93,7 +97,7 @@ impl Blake2b {
     }
 
     /// `out` must have the length that was given to `new`.
-    pub fn finalize_into(mut self, out: &mut [u8]) {
+    pub fn finalize_into(&mut self, out: &mut [u8]) {
         assert!(out.len() == self.out_len);
         for i in self.pos..128 {
             self.buf[i] = 0;
@@ -102,6 +106,13 @@ impl Blake2b {
         for i in 0..out.len() {
             out[i] = (self.h[i / 8] >> (8 * (i % 8))) as u8;
         }
+    }
+}
+
+impl Drop for Blake2b {
+    fn drop(&mut self) {
+        wipe(&mut self.h);
+        wipe(&mut self.buf);
     }
 }
 

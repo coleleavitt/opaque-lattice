@@ -1,9 +1,13 @@
-//! Tests of ML-DSA-65 against vectors from the `fips204` crate.
+//! Tests of ML-DSA-65 against vectors from the `fips204` crate, and of the
+//! draft Dilithium3 against vectors from `pqcrypto-dilithium`.
 
 use crate::hex;
 use crate::keccak::{self, Sponge};
-use crate::mldsa;
-use crate::vectors_mldsa::{KEYS, MANY, REFERENCE_SIGNATURE, SIGNATURES, Z_AT_BOUND};
+use crate::mldsa::{self, legacy};
+use crate::vectors_mldsa::{
+    KEYS, LEGACY_KEYS, LEGACY_MANY, LEGACY_REFERENCE_SIGNATURE, LEGACY_SIGNATURES, MANY, REFERENCE_SIGNATURE,
+    SIGNATURES, Z_AT_BOUND,
+};
 
 const HINTS: usize = 3248;
 const HINT_COUNTS: usize = 3303;
@@ -26,7 +30,67 @@ fn keys(index: usize) -> ([u8; 1952], [u8; 4032]) {
     mldsa::keygen_from_seed(&seed)
 }
 
+fn legacy_keys(index: usize) -> ([u8; 1952], [u8; 4032]) {
+    let seed: [u8; 32] = hex::decode(LEGACY_KEYS[index].0).try_into().unwrap();
+    legacy::keygen_from_seed(&seed)
+}
+
 pub fn run(check: &mut dyn FnMut(&str, bool)) {
+    run_final(check);
+    run_legacy(check);
+}
+
+fn run_legacy(check: &mut dyn FnMut(&str, bool)) {
+    for i in 0..LEGACY_KEYS.len() {
+        let (pk, sk) = legacy_keys(i);
+        check(&format!("legacy dilithium3 keygen, seed {}", i), digest(&pk) == LEGACY_KEYS[i].1 && digest(&sk) == LEGACY_KEYS[i].2);
+    }
+
+    for (key, msg_len, expected) in LEGACY_SIGNATURES {
+        let (pk, sk) = legacy_keys(key);
+        let msg = pattern(msg_len, 3);
+        let sig = legacy::sign(&sk, &msg);
+        check(&format!("legacy dilithium3 sign, key {}, message {}", key, msg_len), digest(&sig) == expected);
+        check(&format!("legacy dilithium3 verify, key {}, message {}", key, msg_len), legacy::verify(&pk, &msg, &sig));
+    }
+
+    let (pk, sk) = legacy_keys(2);
+    let mut all = Sponge::sha3_256();
+    let mut verified = true;
+    for i in 0..LEGACY_MANY.0 {
+        let msg = i.to_le_bytes();
+        let sig = legacy::sign(&sk, &msg);
+        verified &= legacy::verify(&pk, &msg, &sig);
+        all.absorb(&sig);
+    }
+    let mut all_digest = [0u8; 32];
+    all.squeeze(&mut all_digest);
+    check("legacy dilithium3 many signatures", hex::encode(&all_digest) == LEGACY_MANY.1);
+    check("legacy dilithium3 many verifications", verified);
+
+    let msg = b"reference signature";
+    let sig: [u8; 3309] = hex::decode(LEGACY_REFERENCE_SIGNATURE).try_into().unwrap();
+    check("legacy dilithium3 verifies the reference signature", legacy::verify(&pk, msg, &sig));
+    check("legacy dilithium3 rejects another message", !legacy::verify(&pk, b"reference signaturf", &sig));
+    check("legacy dilithium3 rejects another key", !legacy::verify(&legacy_keys(0).0, msg, &sig));
+    check("mldsa rejects a legacy signature", !mldsa::verify(&pk, msg, b"", &sig) && !mldsa::verify_internal(&pk, msg, &sig));
+    let final_sig = mldsa::sign_deterministic(&sk, msg, b"");
+    check("legacy dilithium3 rejects an ML-DSA-65 signature", mldsa::verify(&pk, msg, b"", &final_sig) && !legacy::verify(&pk, msg, &final_sig));
+
+    let mut rejects = |name: &str, change: &dyn Fn(&mut [u8; 3309])| {
+        let mut bad = sig;
+        change(&mut bad);
+        check(&format!("legacy dilithium3 rejects {}", name), bad != sig && !legacy::verify(&pk, msg, &bad));
+    };
+    rejects("a flipped bit in the challenge", &|s| s[0] ^= 1);
+    rejects("a flipped bit after the challenge's 32 bytes", &|s| s[47] ^= 128);
+    rejects("a flipped bit in z", &|s| s[1000] ^= 1);
+    rejects("hints out of order", &|s| s.swap(HINTS, HINTS + 1));
+    rejects("hints with padding that is not 0", &|s| s[HINT_COUNTS - 1] = 1);
+    rejects("a hint count above the limit", &|s| s[HINT_COUNTS + 5] = 56);
+}
+
+fn run_final(check: &mut dyn FnMut(&str, bool)) {
     for i in 0..KEYS.len() {
         let (pk, sk) = keys(i);
         check(&format!("mldsa keygen, seed {}", i), digest(&pk) == KEYS[i].1 && digest(&sk) == KEYS[i].2);

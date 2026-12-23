@@ -1,9 +1,10 @@
 //! RFC 9807 envelope, with the client's static key pair being ML-KEM-768
-//! derived from the randomized password, as `DeriveDiffieHellmanKeyPair` is
+//! derived from the randomized password (its matrix seed from the public
+//! envelope nonce), as `DeriveDiffieHellmanKeyPair` is
 //! in the RFC. The record holds the real public key; the private key exists
 //! only while a client with the right password is logging in.
 
-use crate::{hkdf, hmac, mlkem, rng};
+use crate::{hkdf, hmac, mlkem, rng, zeroize};
 
 pub const NONCE_LEN: usize = 32;
 
@@ -17,6 +18,13 @@ pub struct ClientKeys {
     pub public: [u8; mlkem::EK_LEN],
     pub private: [u8; mlkem::DK_LEN],
     pub export_key: [u8; 64],
+}
+
+impl Drop for ClientKeys {
+    fn drop(&mut self) {
+        zeroize::wipe(&mut self.private);
+        zeroize::wipe(&mut self.export_key);
+    }
 }
 
 fn expand(rwd: &[u8; 64], nonce: &[u8; NONCE_LEN], label: &[u8], len: usize) -> Vec<u8> {
@@ -41,13 +49,19 @@ pub fn cleartext(server_pk: &[u8], client_pk: &[u8], server_id: Option<&[u8]>, c
 }
 
 fn derive(rwd: &[u8; 64], nonce: &[u8; NONCE_LEN], server_pk: &[u8], ids: (Option<&[u8]>, Option<&[u8]>)) -> (ClientKeys, [u8; 64]) {
-    let seed = expand(rwd, nonce, b"PrivateKey", 64);
-    let (public, private) = mlkem::keygen_from_seed(seed[..32].try_into().unwrap(), seed[32..].try_into().unwrap());
-    let auth_key = expand(rwd, nonce, b"AuthKey", 64);
+    // The matrix seed comes from the public nonce, not the password: its
+    // rejection sampling takes a variable time, which must not depend on
+    // a secret.
+    let mut seed = expand(rwd, nonce, b"PrivateKey", 64);
+    let rho: [u8; 32] = hkdf::expand(nonce, b"opaque-lattice/envelope/rho/v1", 32).try_into().unwrap();
+    let (public, private) = mlkem::keygen_with_rho(seed[..32].try_into().unwrap(), &rho, seed[32..].try_into().unwrap());
+    zeroize::wipe(&mut seed);
+    let mut auth_key = expand(rwd, nonce, b"AuthKey", 64);
     let export_key: [u8; 64] = expand(rwd, nonce, b"ExportKey", 64).try_into().unwrap();
     let mut msg = nonce.to_vec();
     msg.extend_from_slice(&cleartext(server_pk, &public, ids.0, ids.1));
     let tag = hmac::hmac_sha512(&auth_key, &msg);
+    zeroize::wipe(&mut auth_key);
     (ClientKeys { public, private, export_key }, tag)
 }
 

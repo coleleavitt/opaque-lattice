@@ -1,6 +1,8 @@
 //! Keccak-f[1600] and the FIPS 202 functions built on it: SHA3-256, SHA3-512,
 //! SHAKE128 and SHAKE256.
 
+use crate::zeroize::wipe;
+
 const RC: [u64; 24] = [
     0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
     0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
@@ -15,8 +17,9 @@ const ROT: [u32; 25] = [
 ];
 
 pub fn keccak_f(a: &mut [u64; 25]) {
+    let mut c = [0u64; 5];
+    let mut b = [0u64; 25];
     for round in 0..24 {
-        let mut c = [0u64; 5];
         for x in 0..5 {
             c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
         }
@@ -26,7 +29,6 @@ pub fn keccak_f(a: &mut [u64; 25]) {
                 a[x + 5 * y] ^= d;
             }
         }
-        let mut b = [0u64; 25];
         for x in 0..5 {
             for y in 0..5 {
                 b[y + 5 * ((2 * x + 3 * y) % 5)] = a[x + 5 * y].rotate_left(ROT[x + 5 * y]);
@@ -39,6 +41,8 @@ pub fn keccak_f(a: &mut [u64; 25]) {
         }
         a[0] ^= RC[round];
     }
+    wipe(&mut b);
+    wipe(&mut c);
 }
 
 /// A sponge in absorbing or squeezing state. `rate` is in bytes.
@@ -102,6 +106,12 @@ impl Sponge {
             *o = self.byte(self.pos);
             self.pos += 1;
         }
+    }
+}
+
+impl Drop for Sponge {
+    fn drop(&mut self) {
+        wipe(&mut self.state);
     }
 }
 

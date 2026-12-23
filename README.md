@@ -19,7 +19,7 @@ rattle-run --proved --build-only . # check the proofs: the crate gets a verdict
 verdict for the whole crate. For Rust-dialect code, that means Rattle proved
 there is no undefined behaviour (memory safety, no out-of-bounds access, no
 overflow UB). A dialect program can still panic, and no functional property
-is proved. The functional claims rest on the 219 tests.
+is proved. The functional claims rest on the 260 tests.
 
 This started as a Rust crate. That crate's OPRF was not oblivious: it sent
 `SHA512(password)`. Its login also accepted anyone without a password
@@ -35,12 +35,15 @@ that are **not** in this repository; see `research/README.md`.
 | `sha512`, `hmac`, `hkdf` | SHA-512, HMAC-SHA512, HKDF-SHA512 | `sha2`, `hmac`, `hkdf` |
 | `blake2b`, `argon2` | BLAKE2b, Argon2id v1.3 | RFC 9106 vector, `blake2`, `argon2` |
 | `mlkem` | ML-KEM-768 (FIPS 203), plus key arithmetic for OT | RustCrypto `ml-kem` |
-| `mldsa` | ML-DSA-65 (FIPS 204) | `fips204` |
+| `mldsa` | ML-DSA-65 (FIPS 204), and `mldsa::legacy` for the pre-standard Dilithium3 of `pqcrypto-dilithium` 0.5 | `fips204`, `pqcrypto-dilithium` |
 | `ot` | 1-of-2 OT from ML-KEM (Masny-Rindal), 1-of-N (Naor-Pinkas) | tests |
 | `aes`, `gc` | AES-256; a garbled AES-256 circuit (free-XOR, half-gates, Boyar-Peralta S-box) | FIPS 197, `aes` |
 | `gc_oprf` | **The protocol's OPRF** | the PRF in the clear |
 | `pool` | Pool, an LWR OPRF (CCS 2025), semi-honest only | the PRF in the clear |
 | `ksf`, `envelope`, `opaque` | Argon2id stretching, RFC 9807 envelope, registration and login | tests |
+| `wire` | Byte encoding of every protocol message: type tag, length checks, no trailing bytes | tests |
+| `zeroize` | Wiping of secrets, and `Secret<N>` that wipes itself on drop | memory scans (see below) |
+| `ct` | Timing tests in the style of dudect (Welch's t-test): `rattle-run --release . -- ct [filter]` | |
 | `attacks` | Attacks that the tests expect to succeed (or, for A9, to fail here) | |
 
 `src/vectors_*.rs` were generated from the Rust reference crates named in
@@ -83,12 +86,22 @@ client fetches its input labels by ML-KEM OT, evaluates, and outputs
 - **Client privacy:** the server sees OT requests, pseudorandom under MLWE.
   The input goes through a probe-resistant matrix (`gc::M_INPUT = 344` OTs)
   against selective-failure attacks.
-- **Malicious server** garbling another circuit learns one chosen bit of
-  `SHA3-256(pw)` per login from acceptance. Only a server holding the record
-  and OPRF key can make a client accept, and that server can already grind
-  passwords offline.
+- **Malicious server:** Yao's protocol trusts the garbler. A server can
+  garble a circuit that is correct only when the input lies in a set of its
+  choice, and learn from each login whether the client accepted. A server
+  holding the record can binary-search a dictionary this way:
+  `attacks::predicate_garbling` finds a password among 64 words in 6 logins.
+  Without a fix, each word costs the attacker one hash, which skips the
+  Argon2id stretching OPAQUE relies on. So the protocol stretches the
+  password with Argon2id *before* the OPRF too (`ksf::pre_stretch`, salted
+  with the credential id). Each word then costs one Argon2id, the same as the
+  offline attack such a server already has. The test checks that count.
+  What remains: the salt is public, so the work can be done before a
+  compromise, and every failed probe is a failed login the user sees. A
+  construction secure against a malicious server (the 2Hash Legendre OPRF,
+  EUROCRYPT 2025) is being implemented as a second option.
 - **Post-quantum:** ML-KEM, AES-256 (128-bit against Grover), Keccak.
-- **Cost:** 815 kB request, 989 kB response (229 kB of it the circuit, the rest
+- **Cost:** 815 kB request, 992 kB response (229 kB of it the circuit, the rest
   OT). Garbling 10 ms, evaluating 5 ms at -O3. This is the price of base OTs
   without OT extension; IKNP/KOS extension would cut the OT part to a few kB
   plus 128 base OTs.
@@ -119,13 +132,19 @@ Here (`opaque.rs`):
   covers both identities, the OPRF messages, the masked response and both
   ciphertexts.
 
+- An unknown username gets a fake record (RFC 9807 section 10.9), derived
+  from the OPRF seed, so KE2 has the same size and shape and the login just
+  fails. All fake records share one client key made at setup, so answering
+  for an unknown user costs no key generation.
+
 `attacks::original_login_bypass` runs A9 against this protocol and the test
 checks that it fails. Removing the static shared secret from the key
 derivation makes that test fail.
 
 Measured at -O3, one thread: a full login with the `owasp_baseline` Argon2id
-profile is 315 ms for client and server together. KE1 is 816 kB, KE2 997 kB,
-KE3 64 B.
+profile, which the client runs twice (before and after the OPRF), takes
+117 ms for client and server together. KE1 is 816 kB, KE2 999 kB,
+KE3 65 B, as encoded by `wire`.
 
 ## Not carried over from the Rust crate
 
@@ -140,15 +159,38 @@ KE3 64 B.
 Messages are in-memory structs with `wire_len()`; there is no byte encoding
 for the protocol messages yet (the garbled circuit has one).
 
+## Side channels and wiping
+
+- **Timing:** `ct` measures, in the style of dudect, each primitive with
+  inputs that differ only in secrets: `ct_eq`, HMAC, HKDF, AES, Argon2id's
+  data-independent half, ML-KEM decapsulation (valid against rejected
+  ciphertexts, fixed against random keys), key generation, garbling,
+  evaluation, and both OT roles. None exceeded dudect's |t| > 4.5. A
+  decapsulation with an early-exit compare, kept as a control, is caught.
+  The machine code of `ct_eq` and of the decapsulation compare has no branch
+  on secret data.
+- **Choices:** the OT receiver selects by masking, not by indexing with the
+  choice bit. The client key's matrix seed comes from the public envelope
+  nonce, so its variable-time rejection sampling depends on nothing secret.
+- **Wiping:** secrets are wiped after use, and key and state types wipe
+  themselves when dropped. Memory dumps searched for known secrets after
+  each call show HMAC, HKDF, Argon2id and ML-KEM key generation clean, and
+  encapsulation and decapsulation leaving only the returned shared secret.
+
+A pass is evidence for one machine and those inputs, not a proof. Rattle
+proves no side-channel property.
+
 ## Known limits
 
-- No constant-time verification beyond reading the source; secrets are not
-  zeroized.
+- The memory scans did not cover AES, the garbled circuit, or debug builds.
+  Rattle's overflow checks branch on secret coefficients in ML-KEM; the
+  branches checked only guard panics that in-range values never reach.
 - `mlkem::decaps` skips the FIPS 203 hash check of the decapsulation key,
   which is always generated locally here.
-- `mldsa` matches final FIPS 204, so it does not interoperate with the old
-  Rust crate's default `pqcrypto-dilithium` backend, which was pre-standard.
-- No protection against user enumeration (RFC 9807 fake records).
+- `mldsa` and `mldsa::legacy` keys have the same sizes, so the bytes do not
+  say which variant a key is. The protocol uses FIPS 204 only.
+- The garbled-circuit OPRF is secure against a malicious client, but not
+  against a malicious server (see above).
 
 ## License
 

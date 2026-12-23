@@ -1,13 +1,14 @@
 //! Argon2id version 0x13 (RFC 9106). Lanes are computed one after another.
 
 use crate::blake2b::{Blake2b, blake2b};
+use crate::zeroize::wipe;
 
 const WORDS: usize = 128;
 const SLICES: usize = 4;
 const VERSION: u32 = 0x13;
 const TYPE_ID: u32 = 2;
 
-type Block = [u64; WORDS];
+pub type Block = [u64; WORDS];
 
 /// The variable-length hash H' of RFC 9106, section 3.3.
 fn long_hash(input: &[&[u8]], out: &mut [u8]) {
@@ -26,12 +27,14 @@ fn long_hash(input: &[&[u8]], out: &mut [u8]) {
     out[..32].copy_from_slice(&v[..32]);
     let mut done = 32;
     while len - done > 64 {
-        let prev = v;
+        let mut prev = v;
         blake2b(&prev, &mut v);
+        wipe(&mut prev);
         out[done..done + 32].copy_from_slice(&v[..32]);
         done += 32;
     }
     blake2b(&v, &mut out[done..]);
+    wipe(&mut v);
 }
 
 #[inline(always)]
@@ -100,6 +103,7 @@ fn compress(x: &Block, y: &Block) -> Block {
     for i in 0..WORDS {
         z[i] ^= r[i];
     }
+    wipe(&mut r);
     z
 }
 
@@ -156,12 +160,12 @@ fn fill_segment(memory: &mut Vec<Block>, shape: &Shape, pass: u32, slice: usize,
             }
         }
         memory[current] = block;
+        wipe(&mut block);
     }
 }
 
-/// Argon2id with the optional secret `k` and associated data `x` of RFC 9106.
-/// Panics if a parameter is outside the RFC's range.
-pub fn argon2id_with(
+/// The memory with the first two blocks of each lane filled in.
+fn initial_memory(
     password: &[u8],
     salt: &[u8],
     k: &[u8],
@@ -170,7 +174,7 @@ pub fn argon2id_with(
     t: u32,
     p: u32,
     out_len: usize,
-) -> Vec<u8> {
+) -> (Shape, Vec<Block>) {
     assert!(p >= 1 && p < 1 << 24, "Argon2 lane count out of range");
     assert!(t >= 1, "Argon2 needs at least one pass");
     assert!(m_kib >= 8 * p, "Argon2 needs 8 KiB per lane");
@@ -202,7 +206,35 @@ pub fn argon2id_with(
             }
         }
     }
+    wipe(&mut h0);
+    wipe(&mut bytes);
+    (shape, memory)
+}
 
+/// The first two slices of the first pass, which read addresses that don't depend on the
+/// password. `ct` times it. The other slices leak the password through their addresses.
+pub fn independent_half(password: &[u8], salt: &[u8], m_kib: u32) -> Vec<Block> {
+    let (shape, mut memory) = initial_memory(password, salt, &[], &[], m_kib, 1, 1, 32);
+    for slice in 0..SLICES / 2 {
+        fill_segment(&mut memory, &shape, 0, slice, 0);
+    }
+    memory
+}
+
+/// Argon2id with the optional secret `k` and associated data `x` of RFC 9106.
+/// Panics if a parameter is outside the RFC's range.
+pub fn argon2id_with(
+    password: &[u8],
+    salt: &[u8],
+    k: &[u8],
+    x: &[u8],
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    out_len: usize,
+) -> Vec<u8> {
+    let (shape, mut memory) = initial_memory(password, salt, k, x, m_kib, t, p, out_len);
+    let lanes = shape.lanes;
     for pass in 0..t {
         for slice in 0..SLICES {
             for lane in 0..lanes {
@@ -212,6 +244,7 @@ pub fn argon2id_with(
     }
 
     let mut last = [0u64; WORDS];
+    let mut bytes = [0u8; 8 * WORDS];
     for lane in 0..lanes {
         let block = &memory[(lane + 1) * shape.lane_len - 1];
         for i in 0..WORDS {
@@ -223,6 +256,11 @@ pub fn argon2id_with(
     }
     let mut out = vec![0u8; out_len];
     long_hash(&[&bytes], &mut out);
+    wipe(&mut bytes);
+    wipe(&mut last);
+    for block in memory.iter_mut() {
+        wipe(block);
+    }
     out
 }
 

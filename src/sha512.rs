@@ -1,5 +1,7 @@
 //! SHA-512 (FIPS 180-4).
 
+use crate::zeroize::wipe;
+
 const K: [u64; 80] = [
     0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
     0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
@@ -59,6 +61,8 @@ fn compress(h: &mut [u64; 8], block: &[u8; 128]) {
     for i in 0..8 {
         h[i] = h[i].wrapping_add(v[i]);
     }
+    wipe(&mut w);
+    wipe(&mut v);
 }
 
 #[derive(Clone)]
@@ -74,6 +78,13 @@ impl Sha512 {
         Sha512 { h: IV, buf: [0u8; 128], pos: 0, total: 0 }
     }
 
+    /// Starts a new message.
+    pub fn reset(&mut self) {
+        self.h = IV;
+        self.pos = 0;
+        self.total = 0;
+    }
+
     pub fn update(&mut self, data: &[u8]) {
         self.total += data.len() as u128;
         for &b in data {
@@ -87,22 +98,37 @@ impl Sha512 {
     }
 
     pub fn finalize(mut self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        self.finish(&mut out);
+        out
+    }
+
+    /// Like `finalize`, without a move that leaves a copy of the state. `reset` has to
+    /// come before the next message.
+    pub fn finish(&mut self, out: &mut [u8; 64]) {
         let bits = (self.total * 8).to_be_bytes();
         self.update(&[0x80]);
         while self.pos != 112 {
             self.update(&[0]);
         }
         self.update(&bits);
-        let mut out = [0u8; 64];
         for i in 0..64 {
             out[i] = (self.h[i / 8] >> (56 - 8 * (i % 8))) as u8;
         }
-        out
+    }
+}
+
+impl Drop for Sha512 {
+    fn drop(&mut self) {
+        wipe(&mut self.h);
+        wipe(&mut self.buf);
     }
 }
 
 pub fn sha512(data: &[u8]) -> [u8; 64] {
     let mut s = Sha512::new();
     s.update(data);
-    s.finalize()
+    let mut out = [0u8; 64];
+    s.finish(&mut out);
+    out
 }

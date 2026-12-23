@@ -11,11 +11,14 @@ pub fn run(check: &mut dyn FnMut(&str, bool)) {
         let (cpre, spre, w) = pool::preprocess();
         pre_wire = w;
         let (st, req) = pool::request(&mut client, cpre, b"tag", &x);
+        let req = pool::Request::from_bytes(&req.to_bytes()).unwrap();
         let resp = pool::blind_eval(&key, &mut server, spre, &req).unwrap();
-        online = req.wire_len() + resp.wire_len();
+        let resp_bytes = resp.to_bytes();
+        online = req.to_bytes().len() + resp_bytes.len();
+        let resp = pool::Response::from_bytes(&resp_bytes).unwrap();
         all &= pool::finalize(st, &resp) == pool::eval(&key, b"tag", &x);
     }
-    check("pool oblivious evaluation equals the PRF", all);
+    check("pool oblivious evaluation equals the PRF, over encoded messages", all);
     println!("     pool wire bytes: pairing {} (once), preprocessing {} per evaluation, online {}", pair_wire, pre_wire, online);
 
     let (cpre, spre, _) = pool::preprocess();

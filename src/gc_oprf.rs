@@ -14,16 +14,22 @@
 //! - **Post-quantum**: ML-KEM for the OT, AES-256 and Keccak for the rest.
 //!   Grover halves AES-256's key strength to 128 bits.
 //!
-//! - **A malicious garbler** may garble some other circuit and watch whether
-//!   the client accepts, learning one chosen bit of `SHA3-256(pw)` per login.
-//!   Acceptance requires an envelope that verifies under the randomized
-//!   password, so only a server holding the user's record and OPRF key can
-//!   ever make a client accept. That server can already grind passwords
-//!   offline, so the bit adds nothing to what it has.
+//! - **A malicious garbler** may garble some other circuit, for example one
+//!   that is correct only when the input lies in a set of its choice, and
+//!   learn from each login whether the client accepted. Yao's protocol is
+//!   only secure against a semi-honest garbler. A server holding the record
+//!   can use this to binary-search a dictionary in about log2(size) logins
+//!   (`attacks::predicate_garbling`). The protocol therefore feeds this OPRF
+//!   a pre-stretched input (`ksf::pre_stretch`), so the search costs one
+//!   Argon2id per word, like the offline attack such a server already has.
+//!   The Legendre OPRF in this crate is the construction that removes the
+//!   leak itself.
 //!
 //! Two moves, as OPAQUE needs: the client picks the OT session id and the
 //! matrix seed is a hash of it, so the receiver cannot choose the matrix.
 
+use crate::wire::{Reader, Writer, tag};
+use crate::zeroize::SecretVec;
 use crate::{aes, gc, hkdf, keccak, ot, sha512};
 
 pub type Key = [u8; 32];
@@ -39,13 +45,21 @@ pub struct Response {
 }
 
 pub struct ClientState {
-    password: Vec<u8>,
+    password: SecretVec,
     ot: ot::ReceiverState,
 }
 
 impl Request {
-    pub fn wire_len(&self) -> usize {
-        32 + self.ot.wire_len()
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::OPRF_REQUEST).bytes(&self.sid).var(&self.ot.to_bytes()).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Request> {
+        let mut r = Reader::new(b, tag::OPRF_REQUEST)?;
+        let sid = r.array()?;
+        let ot = ot::Request::from_bytes(r.var()?)?;
+        r.end()?;
+        Some(Request { sid, ot })
     }
 
     pub fn digest(&self) -> [u8; 32] {
@@ -62,8 +76,16 @@ impl Request {
 }
 
 impl Response {
-    pub fn wire_len(&self) -> usize {
-        self.garbled.to_bytes().len() + self.ot.wire_len()
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::OPRF_RESPONSE).var(&self.garbled.to_bytes()).var(&self.ot.to_bytes()).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Response> {
+        let mut r = Reader::new(b, tag::OPRF_RESPONSE)?;
+        let garbled = gc::Garbled::from_bytes(r.var()?)?;
+        let ot = ot::Response::from_bytes(r.var()?)?;
+        r.end()?;
+        Some(Response { garbled, ot })
     }
 
     pub fn digest(&self) -> [u8; 32] {
@@ -90,7 +112,8 @@ fn setup_for(sid: &[u8; 32]) -> ot::Setup {
     ot::Setup { sid: *sid, rho }
 }
 
-fn input_block(password: &[u8]) -> [u8; 16] {
+/// The AES input block for an OPRF input.
+pub fn input_block(password: &[u8]) -> [u8; 16] {
     let mut s = keccak::Sponge::sha3_256();
     s.absorb(b"opaque-lattice/gc-oprf/input/v1");
     s.absorb(password);
@@ -105,7 +128,9 @@ fn output(password: &[u8], block: &[u8; 16]) -> [u8; 64] {
     h.update(&(password.len() as u64).to_be_bytes());
     h.update(password);
     h.update(block);
-    h.finalize()
+    let mut out = [0u8; 64];
+    h.finish(&mut out);
+    out
 }
 
 /// The per-credential key, as in RFC 9807's `DeriveKeyPair(seed, id)`.
@@ -123,7 +148,7 @@ pub fn blind(password: &[u8]) -> (ClientState, Request) {
     let sid: [u8; 32] = crate::rng::bytes();
     let choices = gc::encode_input(&input_block(password));
     let (st, req) = ot::receiver_request(&setup_for(&sid), &choices);
-    (ClientState { password: password.to_vec(), ot: st }, Request { sid, ot: req })
+    (ClientState { password: SecretVec(password.to_vec()), ot: st }, Request { sid, ot: req })
 }
 
 /// `None` if the request is malformed.
@@ -139,10 +164,15 @@ pub fn evaluate(key: &Key, req: &Request) -> Option<Response> {
 
 /// `None` if the response is malformed.
 pub fn finalize(state: ClientState, resp: &Response) -> Option<[u8; 64]> {
-    let got = ot::receiver_finish(state.ot, &resp.ot)?;
+    let ClientState { password, ot: st } = state;
+    let got = ot::receiver_finish(st, &resp.ot)?;
     let mut labels = Vec::with_capacity(got.len());
     for g in &got {
         labels.push(<[u8; 16]>::try_from(g.as_slice()).ok()?);
     }
-    Some(output(&state.password, &gc::evaluate(&resp.garbled, &labels)))
+    let block = gc::evaluate(&resp.garbled, &labels);
+    for l in labels.iter_mut() {
+        crate::zeroize::wipe(l);
+    }
+    Some(output(&password, &block))
 }
