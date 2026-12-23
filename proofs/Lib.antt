@@ -1,1 +1,201 @@
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod BigEndian
+pub mod PoolCorrect
+pub mod PoolPacking
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.opaque_lattice.crate.needs use
+    masks-ct_eq-loop-i-preserved-goal, masks-select-loop-i-preserved-goal, pool_limb-answer-loop-k-preserved-goal,
+    pool_limb-choose-loop-i-preserved-goal, pool_limb-one_limb-returns-goal,
+    pool_request-impl-Request-from_bytes-returns-in_err-bbar_prime-clause-none-goal,
+    pool_request-impl-Request-from_bytes-returns-in_err-end-clause-none-goal, pool_request-pack_4-returns-goal,
+    pool_request-request_roundtrip-returns-goal, pool_request-unpack_12-returns-goal,
+    wire-impl-Reader-a-take-returns-clause-some-goal
+from Rattle.opaque_lattice.crate.proofs.PoolCorrect use finalize_recovers, sums_agree
+from Rattle.opaque_lattice.crate.proofs.PoolPacking use *
+from Rattle.opaque_lattice.specs use
+    chosen, correction, flipped, inner, masked, negated_sum, opened_sum, pack12, pack4, pool_request, reply, unmask,
+    unpack12, unpack4
+from Rattle.opaque_lattice.types use pool_request-Request
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, bit_and, bit_or, cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌⊎◌
+from RattleLanguage.Target use address_space
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_and-zero, bit_or-eq-zero_iff, bit_or-zero, bit_xor-eq-zero_iff, zero-bit_or
+from native.List use
+    drop-drop, drop-length, drop-take, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne,
+    get_or-set_same, length-set, take-append-drop
+from native.Nat use add-mod-mod, mod-eq_of_lt
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append_assoc, append-nil, drop_next, drop_of_length-le, drop-length,
+    drop-drop, take-append-drop)
+
+-- ---- masks
+
+pub masks-ct_eq-loop-i-preserved {𝓁} : masks-ct_eq-loop-i-preserved-goal {𝓁}
+masks-ct_eq-loop-i-preserved known = grind (auto, drop_next, bit_xor-eq-zero_iff, bit_or-eq-zero_iff)
+
+-- The mask of `select`: all ones for `true`, zero for `false`.
+abbrev pub mask_of : Bool → ℕ
+mask_of bit = cond bit (2 ^ 8 - 1) 0
+
+pub mask_picks : (bit : Bool) (x y : ℕ) → x < 2 ^ 8 → y < 2 ^ 8
+    → bit_or (bit_and x (mask_of bit)) (bit_and y (2 ^ 8 - 1 - mask_of bit)) ≡ cond bit x y
+mask_picks true x y hx hy = grind_qf (bit_and-two-pow-sub-one 8 x, bit_and-zero y, bit_or-zero x)
+mask_picks false x y hx hy = grind_qf (bit_and-two-pow-sub-one 8 y, bit_and-zero x, zero-bit_or y)
+
+pub at_cond : (bit : Bool) (a b : List ℕ) (i x y : ℕ) → get_elem? a i ≡ Some x → get_elem? b i ≡ Some y
+    → get_elem? (cond bit a b) i ≡ Some (cond bit x y)
+at_cond true a b i x y ha hb = ha
+at_cond false a b i x y ha hb = hb
+
+pub mask_is : (bit : Bool) → (2 ^ 8 - cond bit 1 0) % 2 ^ 8 ≡ mask_of bit
+mask_is true = refl
+mask_is false = refl
+
+pub masks-select-loop-i-preserved {𝓁} : masks-select-loop-i-preserved-goal {𝓁}
+masks-select-loop-i-preserved known =
+    let bit = known.args.bit in
+    let mask : known.wrapping_neg-mask.result ≡ mask_of bit = known.wrapping_neg-mask.ensures.value ∙ mask_is bit in
+    let item = mask_picks bit known.element-a.value known.element-b.value known.ranges-a.value known.ranges-b.value in
+    let chosen = take_next (cond bit known.args.a.now known.args.b.now) known.loop-i.i
+        (at_cond bit known.args.a.now known.args.b.now known.loop-i.i known.element-a.value known.element-b.value
+            known.element-a.is known.element-b.is) in
+    grind (auto, mask, item, chosen)
+
+-- ---- wire
+
+pub cut_at : (xs : List ℕ) (i n : ℕ) → drop i xs ≡ take n (drop i xs) ++ drop (i + n) xs
+cut_at xs i n = sym (take-append-drop n (drop i xs)) ∙ ap (λ rest. take n (drop i xs) ++ rest) (drop-drop n i xs)
+
+pub wire-impl-Reader-a-take-returns-clause-some {𝓁} : wire-impl-Reader-a-take-returns-clause-some-goal {𝓁}
+wire-impl-Reader-a-take-returns-clause-some known s is =
+    let picked : s.now ≡ take known.args.n (drop known.fields_of-self.next known.fields_of-self.input.now) =
+        let same : s.now ≡ known.index-s.result.now = grind_qf only (is) in
+        grind (known.index-s.ensures.value, same, drop-take) in
+    grind (auto, picked, cut_at known.fields_of-self.input.now known.fields_of-self.next known.args.n)
+
+-- ---- pool_request
+
+pub pool_request-unpack_12-returns {𝓁} : pool_request-unpack_12-returns-goal {𝓁}
+pool_request-unpack_12-returns known = grind (default_tactic, unpack12-few)
+
+pub pool_request-pack_4-returns {𝓁} : pool_request-pack_4-returns-goal {𝓁}
+pool_request-pack_4-returns known = grind (default_tactic, pack4-few)
+
+pub pool_request-impl-Request-from_bytes-returns-in_err-end-clause-none {𝓁} : pool_request-impl-Request-from_bytes-returns-in_err-end-clause-none-goal {𝓁}
+pool_request-impl-Request-from_bytes-returns-in_err-end-clause-none known _ ctr packed corrections is_p is_c same =
+    let start = known.new-r.ensures.some _ known.in_ok-r.is in
+    let after_ctr = known.u64-ctr.ensures.some _ known.in_ok-ctr.is in
+    let after_packed = known.take-packed.ensures.some _ known.in_ok-packed.is in
+    let after_all = known.take-corrections.ensures.some _ known.in_ok-corrections.is in
+    let empty = pool_request-ends 11 known.in_ok-ctr.field-0 ctr known.in_ok-packed.field-0.now
+        known.in_ok-corrections.field-0.now known.borrow-take-2.new packed corrections
+        (after_packed.0 ∙ sym is_p) (after_all.0 ∙ sym is_c)
+        (cc only (start, after_ctr, after_packed.1, after_all.1, same)) in
+    grind_qf only (known.end.ensures.value, empty, known.in_err-end.is)
+
+pub pool_request-impl-Request-from_bytes-returns-in_err-bbar_prime-clause-none {𝓁} : pool_request-impl-Request-from_bytes-returns-in_err-bbar_prime-clause-none-goal {𝓁}
+pool_request-impl-Request-from_bytes-returns-in_err-bbar_prime-clause-none known = grind (default_tactic, length-unpack4)
+
+pub pool_request-request_roundtrip-returns {𝓁} : pool_request-request_roundtrip-returns-goal {𝓁}
+pool_request-request_roundtrip-returns known = go known.from_bytes.result refl
+  where
+    r : pool_request-Request
+    r = known.args.r.now
+    even : length r.e ≡ 2 * 3856
+    even = omega only (known.requires.unnamed-1)
+    sent : known.deref.result.now ≡ pool_request 11 r.ctr (pack12 r.e) (pack4 r.bbar_prime)
+    sent = grind_qf only (known.deref.ensures.value, known.to_bytes.ensures.value)
+    packed_length : length (pack12 r.e) ≡ 11568
+    packed_length = length-pack12 3856 r.e even
+    corrections_length : length (pack4 r.bbar_prime) ≡ 8
+    corrections_length = length-pack4 8 r.bbar_prime known.ranges.r-bbar_prime-length
+    go : (got : _) → known.from_bytes.result ≡ got → known.from_bytes.result ≡ Some r
+    go None is = absurd (known.from_bytes.ensures.none is r.ctr (pack12 r.e) (pack4 r.bbar_prime) packed_length corrections_length sent)
+    go (Some it) is =
+        let got = known.from_bytes.ensures.some it is in
+        let parts = pool_request-parts 11 it.ctr r.ctr got.0 got.1 (pack12 r.e) (pack4 r.bbar_prime)
+            (known.from_bytes.range-variants.Some it is).0 known.ranges.r-ctr (got.2 ∙ sym packed_length)
+            (sym (got.4) ∙ sent) in
+        let e_back = unpack12-pack12 3856 r.e even (known.requires.unnamed-2.0) in
+        let bbar_back = unpack4-pack4 8 r.bbar_prime known.ranges.r-bbar_prime-length (known.requires.unnamed-2.1) in
+        grind_qf only (is, got.5, got.6, parts.0, parts.1, parts.2, e_back, bbar_back)
+
+-- ---- pool_limb
+
+pub pool_limb-choose-loop-i-preserved {𝓁} : pool_limb-choose-loop-i-preserved-goal {𝓁}
+pool_limb-choose-loop-i-preserved known =
+    elim known.if-bits.branch [ inl way ↦ grind (default_tactic) | inr way ↦ grind (default_tactic) ]
+
+pub pool_limb-answer-loop-k-preserved {𝓁} : pool_limb-answer-loop-k-preserved-goal {𝓁}
+pool_limb-answer-loop-k-preserved known =
+    let y : List ℕ = known.loop-k.y in
+    let i : ℕ = known.loop-k.k in
+    let masks : ℕ → ℕ = λ j. get_or known.args.masks.now j 0 in
+    let index : ℕ = (i + 16 - known.args.corrected % 16) % 16 in
+    let value : ℕ = (known.rounded.result + known.element-masks.value) % 256 in
+    let long : length y ≡ 16 = known.ranges-loop-k.y-length in
+    let next : (i + 1) % address_space known.target ≡ i + 1 = grind (default_tactic) in
+    let in_masks : index < length known.args.masks.now = omega (known.ranges.masks-length) in
+    let mask : known.element-masks.value ≡ masks index =
+        grind_qf only (known.element-masks.is, get_elem?-eq-get_or known.args.masks.now 0 in_masks) in
+    let right : value ≡ reply 256 16 known.args.sum known.args.corrected masks i =
+        grind_qf only (known.rounded.is, mask) in
+    ( (length-set y i value ∙ long)
+    , λ j below.
+        let cases : (j ≡ i) ⊎ (j < i) = omega (next) in
+        elim cases [
+          | inl same ↦
+              rw same (get_or-set_same y i value 0 omega ∙ right)
+          | inr lt ↦
+              get_or-set-ne y i j value 0 (λ e. absurd omega) ∙ known.loop-k.invariant.1 j lt
+        ]
+    )
+
+pub pool_limb-one_limb-returns {𝓁} : pool_limb-one_limb-returns-goal {𝓁}
+pool_limb-one_limb-returns known =
+    let xs : List ℕ = known.args.a.now in
+    let sk = known.args.sk.now in
+    let bits = known.args.bits.now in
+    let r0 : List ℕ = known.args.r0.now in
+    let r1 : List ℕ = known.args.r1.now in
+    let choice : ℕ = known.args.choice in
+    let masks : ℕ → ℕ = λ j. get_or known.args.masks.now j 0 in
+    let c : ℕ = known.mask_elements-c_sum.result.0 in
+    let C : ℕ = negated_sum 4096 (chosen (flipped bits sk) r0 r1) in
+    let corrected : ℕ = known.correct-corrected.result in
+    let y : List ℕ = known.answer-y.result in
+    let choice_small : choice < 16 = known.requires.unnamed-5 in
+    -- What each party holds.
+    let c_is : c ≡ C % 4096 = grind_qf only (known.mask_elements-c_sum.ensures.sum, known.deref-3.ensures.value,
+        known.choose-known.ensures.values, known.deref.ensures.value, known.flip-bbar.ensures.bits) in
+    let sum_is : known.open_sum.result ≡ opened_sum 4096 (masked 4096 xs (chosen (flipped bits sk) r0 r1) (chosen (flipped bits sk) r1 r0)) sk (chosen bits r0 r1) % 4096 =
+        grind_qf only (known.open_sum.ensures.value, known.deref-5.ensures.value, known.deref-6.ensures.value,
+            known.mask_elements-c_sum.ensures.elements, known.deref-3.ensures.value, known.deref-4.ensures.value,
+            known.choose-known.ensures.values, known.choose-hidden.ensures.values, known.choose-opened.ensures.values,
+            known.deref.ensures.value, known.deref-2.ensures.value, known.flip-bbar.ensures.bits) in
+    let total : known.open_sum.result ≡ (inner xs sk + c) % 4096 =
+        sum_is ∙ sums_agree 4096 xs sk bits r0 r1 omega known.requires.unnamed-1 known.requires.unnamed-2 known.requires.unnamed-3 known.requires.unnamed-4
+        ∙ sym (add-mod-mod (inner xs sk) C 4096) ∙ ap (λ n. (inner xs sk + n) % 4096) (sym c_is) in
+    let corrected_is : corrected ≡ correction 16 c choice =
+        known.correct-corrected.ensures.value ∙ ap (correction 16 c) (mod-eq_of_lt choice_small) in
+    let in_masks : choice < length known.args.masks.now = omega (known.ranges.masks-length) in
+    let mask_is : known.element-masks.value ≡ masks choice =
+        grind_qf only (known.element-masks.is, get_elem?-eq-get_or known.args.masks.now 0 in_masks) in
+    let mask_small : masks choice < 256 = omega (sym mask_is, known.ranges-masks.value) in
+    let answered : get_or y (c % 16) 0 ≡ reply 256 16 ((inner xs sk + c) % 4096) (correction 16 c choice) masks (c % 16) =
+        known.answer-y.ensures.value (c % 16) omega
+        ∙ ap (λ n. reply 256 16 n corrected masks (c % 16)) total
+        ∙ ap (λ n. reply 256 16 ((inner xs sk + c) % 4096) n masks (c % 16)) corrected_is in
+    known.finish.ensures.value
+    ∙ ap (λ m. unmask 256 16 c m (get_or y (c % 16) 0)) mask_is
+    ∙ ap (unmask 256 16 c (masks choice)) answered
+    ∙ finalize_recovers 256 16 (inner xs sk) c choice masks omega choice_small mask_small

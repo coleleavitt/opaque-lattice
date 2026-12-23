@@ -1,0 +1,153 @@
+//! Pool's online arithmetic for one limb, with its contracts proved. `pool`
+//! calls these functions for each of its limbs.
+//!
+//! `one_limb` runs both parties in the order of the protocol, and its contract
+//! is Pool's correctness: the client gets `floor((<a, sk> mod Q) / DELTA)`,
+//! for every input, key and randomness. It takes what the OTs deliver as
+//! given: the server holds the one random value that each bit of `bits`
+//! picks, and the client the one mask that `choice` picks.
+//!
+//! The contracts say what the functions return. They say nothing of privacy.
+
+#![dialect(Rattle)]
+
+use crate::pool::{DELTA, P, Q};
+
+ghost { from Rattle.opaque_lattice.specs use chosen, correction, flipped, inner, masked, negated_sum, opened_sum, reply, unmask };
+ghost { from native.List use get_elem?, get_or };
+
+/// `bits XOR sk`, which the server sends when it pairs.
+#[total]
+pub fn flip(bits: &[bool], sk: &[bool]) -> Vec<bool>
+    requires { length bits.now ≡ length sk.now }
+    ensures bits { result ≡ flipped bits.now sk.now }
+    ensures size { length result ≡ length bits.now }
+{
+    let mut out = Vec::with_capacity(bits.len());
+    for i in 0..bits.len() {
+        out.push(bits[i] ^ sk[i]);
+    }
+    out
+}
+
+/// At each position `r1` if the bit is set, else `r0`. The bits are public.
+#[total]
+pub fn choose(bits: &[bool], r0: &[u32], r1: &[u32]) -> Vec<u32>
+    requires { length r0.now ≡ length bits.now }
+    requires { length r1.now ≡ length bits.now }
+    ensures values { result ≡ chosen bits.now r0.now r1.now }
+    ensures size { length result ≡ length bits.now }
+{
+    let mut out = Vec::with_capacity(bits.len());
+    for i in 0..bits.len() {
+        let (x0, x1) = (r0[i], r1[i]);
+        out.push(if bits[i] { x1 } else { x0 });
+    }
+    out
+}
+
+/// The client's `c_sum` and masked elements.
+#[total]
+pub fn mask_elements(a: &[u32], known: &[u32], hidden: &[u32]) -> (u32, Vec<u32>)
+    requires { length known.now ≡ length a.now }
+    requires { length hidden.now ≡ length a.now }
+    ensures sum { result.0 ≡ negated_sum types.pool-Q known.now % types.pool-Q }
+    ensures elements { result.1 ≡ masked types.pool-Q a.now known.now hidden.now }
+    ensures size { length result.1 ≡ length a.now }
+{
+    let mut c_sum = 0u32;
+    let mut e = Vec::with_capacity(a.len());
+    for i in 0..a.len() {
+        let c = (Q - known[i] % Q) % Q;
+        e.push((a[i] % Q + c + hidden[i] % Q) % Q);
+        c_sum = (c_sum + c) % Q;
+    }
+    (c_sum, e)
+}
+
+/// The client's correction for the 1-of-`DELTA` OT.
+#[total]
+pub fn correct(c_sum: u32, choice: u8) -> u8
+    ensures { result ≡ correction types.pool-DELTA c_sum (choice % types.pool-DELTA) }
+{
+    ((c_sum % DELTA + DELTA - choice as u32 % DELTA) % DELTA) as u8
+}
+
+/// The server's sum over its random values `r`. No branch or index on `sk`.
+#[total]
+pub fn open_sum(e: &[u32], sk: &[bool], r: &[u32]) -> u32
+    requires { length sk.now ≡ length e.now }
+    requires { length r.now ≡ length e.now }
+    ensures { result ≡ opened_sum types.pool-Q e.now sk.now r.now % types.pool-Q }
+{
+    let mut sum = 0u32;
+    for i in 0..e.len() {
+        let atil = (sk[i] as u32 * (e[i] % Q) + Q - r[i] % Q) % Q;
+        sum = (sum + atil) % Q;
+    }
+    sum
+}
+
+/// The server's answers, one for each index that the client might hold.
+#[total]
+pub fn answer(sum: u32, corrected: u8, masks: &[u8; 16]) -> [u8; 16]
+    requires { sum < types.pool-Q }
+    ensures { (k : ℕ) → k < 16 → get_or result k 0 ≡ reply types.pool-P types.pool-DELTA sum corrected (λ i. get_or masks.now i 0) k }
+{
+    let mut y = [0u8; 16];
+    for k in 0..16usize {
+        let rounded = ((sum + Q - k as u32) % Q) / DELTA;
+        let mask = masks[(k + 16 - corrected as usize % 16) % 16];
+        y[k] = ((rounded + mask as u32) % P) as u8;
+    }
+    y
+}
+
+/// The client's output, from the one answer whose mask it knows.
+#[total]
+pub fn finish(c_sum: u32, mask: u8, y: &[u8; 16]) -> u8
+    ensures { result ≡ unmask types.pool-P types.pool-DELTA c_sum mask (get_or y.now (c_sum % types.pool-DELTA) 0) }
+{
+    let k = c_sum % DELTA;
+    let shift = (c_sum - k) / DELTA;
+    ((y[k as usize] as u32 + 2 * P - mask as u32 - shift % P) % P) as u8
+}
+
+/// The PRF's limb, with the key in the clear. No branch or index on `sk`.
+#[total]
+pub fn evaluate(a: &[u32], sk: &[bool]) -> u8
+    requires { length sk.now ≡ length a.now }
+    ensures { result ≡ inner a.now sk.now % types.pool-Q / types.pool-DELTA }
+{
+    let mut sum = 0u32;
+    for i in 0..a.len() {
+        sum = (sum + sk[i] as u32 * (a[i] % Q)) % Q;
+    }
+    (sum / DELTA) as u8
+}
+
+/// Both parties, for one limb. `r0` and `r1` are the client's random OT
+/// values, `bits` the server's choices, and `masks` the server's values in the
+/// 1-of-`DELTA` OT.
+#[total]
+pub fn one_limb(a: &[u32], sk: &[bool], bits: &[bool], r0: &[u32], r1: &[u32], choice: u8, masks: &[u8; 16]) -> u8
+    requires { length sk.now ≡ length a.now }
+    requires { length bits.now ≡ length a.now }
+    requires { length r0.now ≡ length a.now }
+    requires { length r1.now ≡ length a.now }
+    requires { choice < types.pool-DELTA }
+    ensures { result ≡ inner a.now sk.now % types.pool-Q / types.pool-DELTA }
+{
+    // Pairing: the server sends `bbar`, and its OTs give it `opened`.
+    let bbar = flip(bits, sk);
+    let opened = choose(bits, r0, r1);
+    // The client's request.
+    let known = choose(&bbar, r0, r1);
+    let hidden = choose(&bbar, r1, r0);
+    let (c_sum, e) = mask_elements(a, &known, &hidden);
+    let corrected = correct(c_sum, choice);
+    // The server's response.
+    let y = answer(open_sum(&e, sk, &opened), corrected, masks);
+    // The client's output, with the one mask that its OT gave it.
+    finish(c_sum, masks[choice as usize], &y)
+}

@@ -1,9 +1,9 @@
 //! opaque-lattice, in Rattle.
 //!
-//! Every module is written in Rattle's Rust dialect for now: overflow and bad
-//! indexes panic, and no contracts are written yet. The files are `.rt`, so
-//! any of them can take contracts and proofs, by saying
-//! `#![dialect(Rattle)]` and adding them.
+//! Most modules are written in Rattle's Rust dialect: overflow and bad indexes
+//! panic, and there are no contracts. `wipe`, `masks`, `wire`, `wire_roundtrip`,
+//! `pool_limb` and `pool_request` say `#![dialect(Rattle)]`, and have contracts
+//! with proofs in `proofs/`. Any other file can do the same.
 
 #![dialect(Rust)]
 
@@ -37,6 +37,7 @@ mod keccak;
 mod kpke;
 mod ksf;
 mod legendre_oprf;
+mod masks;
 mod mldsa;
 mod mlkem;
 mod opaque;
@@ -44,6 +45,8 @@ mod opaque_cascade;
 mod opaque_legendre;
 mod ot;
 mod pool;
+mod pool_limb;
+mod pool_request;
 mod quicksilver;
 mod ristretto;
 mod rng;
@@ -62,6 +65,7 @@ mod tests_opaque;
 mod tests_opaque_legendre;
 mod tests_ot;
 mod tests_pool;
+mod tests_proved;
 mod tests_ristretto;
 mod tests_sym;
 mod vectors_gc;
@@ -71,7 +75,9 @@ mod vectors_mlkem;
 mod vectors_ristretto;
 mod vectors_sym;
 mod vole_plus;
+mod wipe;
 mod wire;
+mod wire_roundtrip;
 mod zeroize;
 
 use std::process::ExitCode;
@@ -111,6 +117,7 @@ fn main() -> ExitCode {
     tests_ristretto::run(&mut |n: &str, ok: bool| check(n, ok, &mut failures));
     tests_aesop::run(&mut |n: &str, ok: bool| check(n, ok, &mut failures));
     tests_cascade::run(&mut |n: &str, ok: bool| check(n, ok, &mut failures));
+    tests_proved::run(&mut |n: &str, ok: bool| check(n, ok, &mut failures));
     println!("failures: {}", failures);
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

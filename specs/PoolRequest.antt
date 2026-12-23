@@ -1,0 +1,36 @@
+from Rattle.core.specs.Numbers.Bits use big_endian
+from RattleGenerated.Prelude use List, [], bit_or, ℕ, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌
+
+-- Two elements of 12 bits in three bytes, as Pool's request has them. An odd last one is paired with 0.
+abbrev pub pack12 : List ℕ → List ℕ
+pack12 [] = []
+pack12 [ a ] = [ a % 256, bit_or (a / 256 % 256) 0, 0 ]
+pack12 (a ∷ b ∷ rest) = a % 256 ∷ bit_or (a / 256 % 256) (b % 16 * 16) ∷ b / 16 % 256 ∷ pack12 rest
+
+abbrev pub unpack12 : List ℕ → List ℕ
+unpack12 (x ∷ y ∷ z ∷ rest) = (x + y % 16 * 256) ∷ (y / 16 + z * 16) ∷ unpack12 rest
+unpack12 [ _, _ ] = []
+unpack12 [ _ ] = []
+unpack12 [] = []
+
+-- Two values of 4 bits in a byte, the first in the low half.
+abbrev pub pack4 : List ℕ → List ℕ
+pack4 (a ∷ b ∷ rest) = bit_or a (b % 16 * 16) ∷ pack4 rest
+pack4 [ _ ] = []
+pack4 [] = []
+
+abbrev pub unpack4 : List ℕ → List ℕ
+unpack4 [] = []
+unpack4 (x ∷ rest) = x % 16 ∷ x / 16 ∷ unpack4 rest
+
+abbrev pub pool_request : (tag ctr : ℕ) (packed corrections : List ℕ) → List ℕ
+pool_request tag ctr packed corrections = tag ∷ big_endian 8 ctr ++ packed ++ corrections
+
+-- Each item is below the bound.
+abbrev pub AreBelow : ℕ → List ℕ → Type 0
+AreBelow bound [] = ⊤
+AreBelow bound (x ∷ rest) = (x < bound) × AreBelow bound rest
+
+-- Elements below `Q = 2^12`, and corrections below `DELTA = 16`.
+abbrev pub IsPoolRequest : (e bbar_prime : List ℕ) → Type 0
+IsPoolRequest e bbar_prime = AreBelow (2 ^ 12) e × AreBelow 16 bbar_prime

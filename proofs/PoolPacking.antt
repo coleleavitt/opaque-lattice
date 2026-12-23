@@ -1,0 +1,79 @@
+-- What `pool_request` packs, it unpacks: the lists alone, with no code.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use is_nil
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.opaque_lattice.crate.proofs.BigEndian use append_same, big_endian-front, length-big_endian
+from Rattle.opaque_lattice.specs use AreBelow, pack12, pack4, pool_request, unpack12, unpack4
+from RattleGenerated.Prelude use
+    List, [], bit_or, length, refl, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from native.Bits use bit_or_comm, mul-two-pow-bit_or
+from native.List use length-append
+from std.Path use ap, sym, ◌∙◌
+
+pub unpack12-few : (b : List ℕ) → length b < 3 → unpack12 b ≡ []
+unpack12-few [] _ = refl
+unpack12-few [ _ ] _ = refl
+unpack12-few [ _, _ ] _ = refl
+unpack12-few (_ ∷ _ ∷ _ ∷ rest) few = absurd omega
+
+pub pack4-few : (v : List ℕ) → length v < 2 → pack4 v ≡ []
+pack4-few [] _ = refl
+pack4-few [ _ ] _ = refl
+pack4-few (_ ∷ _ ∷ rest) few = absurd omega
+
+-- A byte whose halves are `low` and `high`.
+pub halves : (low high : ℕ) → low < 2 ^ 4 → bit_or low (high * 2 ^ 4) ≡ high * 2 ^ 4 + low
+halves low high small = bit_or_comm low (high * 2 ^ 4) ∙ mul-two-pow-bit_or 4 high low small
+
+pub unpack12-pack12 : (k : ℕ) (e : List ℕ) → length e ≡ 2 * k → AreBelow (2 ^ 12) e → unpack12 (pack12 e) ≡ e
+unpack12-pack12 _ [] _ _ = refl
+unpack12-pack12 k [ _ ] even _ = absurd omega
+unpack12-pack12 zero (_ ∷ _ ∷ rest) even _ = absurd omega
+unpack12-pack12 (suc k) (a ∷ b ∷ rest) even (a_small, (b_small, small)) =
+    let middle = halves (a / 256 % 256) (b % 16) omega in
+    let first : a % 256 + bit_or (a / 256 % 256) (b % 16 * 16) % 16 * 256 ≡ a = omega (middle) in
+    let second : bit_or (a / 256 % 256) (b % 16 * 16) / 16 + b / 16 % 256 * 16 ≡ b = omega (middle) in
+    grind_qf (first, second, unpack12-pack12 k rest omega small)
+
+pub length-pack12 : (k : ℕ) (e : List ℕ) → length e ≡ 2 * k → length (pack12 e) ≡ 3 * k
+length-pack12 k [] even = omega
+length-pack12 k [ _ ] even = absurd omega
+length-pack12 zero (_ ∷ _ ∷ rest) even = absurd omega
+length-pack12 (suc k) (a ∷ b ∷ rest) even = let tail = length-pack12 k rest omega in omega
+
+pub unpack4-pack4 : (k : ℕ) (v : List ℕ) → length v ≡ 2 * k → AreBelow 16 v → unpack4 (pack4 v) ≡ v
+unpack4-pack4 _ [] _ _ = refl
+unpack4-pack4 k [ _ ] even _ = absurd omega
+unpack4-pack4 zero (_ ∷ _ ∷ rest) even _ = absurd omega
+unpack4-pack4 (suc k) (a ∷ b ∷ rest) even (a_small, (b_small, small)) =
+    let byte = halves a (b % 16) a_small in
+    let first : bit_or a (b % 16 * 16) % 16 ≡ a = omega (byte) in
+    let second : bit_or a (b % 16 * 16) / 16 ≡ b = omega (byte) in
+    grind_qf (first, second, unpack4-pack4 k rest omega small)
+
+pub length-pack4 : (k : ℕ) (v : List ℕ) → length v ≡ 2 * k → length (pack4 v) ≡ k
+length-pack4 k [] even = omega
+length-pack4 k [ _ ] even = absurd omega
+length-pack4 zero (_ ∷ _ ∷ rest) even = absurd omega
+length-pack4 (suc k) (a ∷ b ∷ rest) even = let tail = length-pack4 k rest omega in omega
+
+pub length-unpack4 : (b : List ℕ) → length (unpack4 b) ≡ 2 * length b
+length-unpack4 [] = refl
+length-unpack4 (_ ∷ rest) = let tail = length-unpack4 rest in omega
+
+-- A request's three parts can be read off its bytes.
+pub pool_request-parts : (tag n m : ℕ) (p q p' q' : List ℕ) → n < 2 ^ 64 → m < 2 ^ 64 → length p ≡ length p'
+    → pool_request tag n p q ≡ pool_request tag m p' q'
+    → (n ≡ m) × (p ≡ p') × (q ≡ q')
+pool_request-parts tag n m p q p' q' small small' same_length same =
+    let front = big_endian-front 8 n m (p ++ q) (p' ++ q') small small' cc in
+    let back = append_same p p' same_length (front.1) in
+    (front.0, back.0, back.1)
+
+-- Nothing follows a request.
+pub pool_request-ends : (tag n m : ℕ) (p q rest p' q' : List ℕ) → length p ≡ length p' → length q ≡ length q'
+    → tag ∷ big_endian 8 n ++ (p ++ (q ++ rest)) ≡ pool_request tag m p' q' → rest ≡ []
+pool_request-ends tag n m p q rest p' q' same_p same_q same =
+    let total = ap length same in
+    is_nil rest (omega (total, length-append p (q ++ rest), length-append q rest, length-append p' q', same_p, same_q))

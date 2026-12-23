@@ -1,0 +1,45 @@
+//! Runs the functions whose contracts state a whole roundtrip or a whole
+//! protocol. The proved build covers every input; these are a few.
+
+use crate::{hmac, pool, pool_limb, pool_request, rng, wire_roundtrip, zeroize};
+
+pub fn run(check: &mut dyn FnMut(&str, bool)) {
+    let mut ok = true;
+    for v in [0u32, 1, 0x0102_0304, u32::MAX] {
+        ok &= wire_roundtrip::u32_roundtrip(7, v) == Some(v);
+    }
+    for v in [0u64, 1, 0x0102_0304_0506_0708, u64::MAX] {
+        ok &= wire_roundtrip::u64_roundtrip(7, v) == Some(v);
+    }
+    check("wire integers survive a roundtrip", ok);
+    let ok = wire_roundtrip::var_roundtrip(7, b"") == Some(vec![]) && wire_roundtrip::var_roundtrip(7, b"abc") == Some(b"abc".to_vec());
+    check("wire strings survive a roundtrip", ok);
+    check("wire refuses another tag", wire_roundtrip::is_refused(1, 2, b"abc"));
+
+    let e: Vec<u32> = (0..pool::N * pool::LIMBS).map(|_| rng::below(pool::Q as u64) as u32).collect();
+    let mut bbar_prime = [0u8; pool::LIMBS];
+    for x in bbar_prime.iter_mut() {
+        *x = rng::below(pool::DELTA as u64) as u8;
+    }
+    let sent = pool::Request { ctr: 5, e, bbar_prime };
+    let got = pool_request::Request::from_bytes(&sent.to_bytes()).unwrap();
+    check("pool request survives a roundtrip", got.ctr == sent.ctr && got.e == sent.e && got.bbar_prime == sent.bbar_prime);
+
+    let mut ok = true;
+    for _ in 0..32 {
+        let a: [u32; 40] = std::array::from_fn(|_| rng::below(pool::Q as u64) as u32);
+        let r0: [u32; 40] = std::array::from_fn(|_| rng::below(pool::Q as u64) as u32);
+        let r1: [u32; 40] = std::array::from_fn(|_| rng::below(pool::Q as u64) as u32);
+        let sk: [bool; 40] = std::array::from_fn(|_| rng::below(2) == 1);
+        let bits: [bool; 40] = std::array::from_fn(|_| rng::below(2) == 1);
+        let masks: [u8; 16] = rng::bytes();
+        let choice = rng::below(16) as u8 % 16;
+        let sum: u32 = (0..40).map(|i| if sk[i] { a[i] } else { 0 }).sum();
+        ok &= pool_limb::one_limb(&a, &sk, &bits, &r0, &r1, choice, &masks) as u32 == sum % pool::Q / pool::DELTA;
+    }
+    check("pool one limb gives the PRF", ok);
+
+    let mut secret = [0xa5u8; 33];
+    zeroize::wipe(&mut secret);
+    check("wipe leaves zeros", hmac::ct_eq(&secret, &[0u8; 33]));
+}

@@ -3,93 +3,174 @@
 //! with a one-byte type tag, so one kind of message cannot be parsed as
 //! another. Decoding returns `None` on any mismatch, including trailing
 //! bytes.
+//!
+//! The contracts are proved. A clause sees a `Writer` as the bytes written so
+//! far and a `Reader` as the bytes still to be read. So each `Some` clause says
+//! that what was read is what stood at the front of the input, and each `None`
+//! clause says that the input held no such encoding. `tests_wire` puts the two
+//! sides together.
 
+#![dialect(Rattle)]
+
+use std::marker::Model;
+
+#[derive(Drop)]
 pub struct Writer {
     pub out: Vec<u8>,
 }
 
+impl Model for Writer {
+    ghost Value = { List ℕ };
+    ghost Writer = { λ out. out };
+}
+
 impl Writer {
-    pub fn new(tag: u8) -> Writer {
-        Writer { out: vec![tag] }
+    #[total]
+    pub fn new(tag: u8) -> Writer
+        ensures { result ≡ [ tag ] }
+    {
+        let mut out = Vec::new();
+        out.push(tag);
+        Writer { out }
     }
 
-    pub fn bytes(&mut self, b: &[u8]) -> &mut Writer {
+    #[total]
+    pub fn bytes(&mut self, b: &[u8]) -> &mut Writer
+        ensures written { result.old ≡ self.old ++ b.now }
+        ensures lent { self.new ≡ result.new }
+    {
         self.out.extend_from_slice(b);
         self
     }
 
-    pub fn u32(&mut self, v: u32) -> &mut Writer {
+    #[total]
+    pub fn u32(&mut self, v: u32) -> &mut Writer
+        ensures written { result.old ≡ self.old ++ specs.big_endian 4 v }
+        ensures lent { self.new ≡ result.new }
+    {
         self.out.extend_from_slice(&v.to_be_bytes());
         self
     }
 
-    pub fn u64(&mut self, v: u64) -> &mut Writer {
+    #[total]
+    pub fn u64(&mut self, v: u64) -> &mut Writer
+        ensures written { result.old ≡ self.old ++ specs.big_endian 8 v }
+        ensures lent { self.new ≡ result.new }
+    {
         self.out.extend_from_slice(&v.to_be_bytes());
         self
     }
 
-    pub fn var(&mut self, b: &[u8]) -> &mut Writer {
-        self.u32(b.len() as u32);
+    /// The length is written modulo 2^32, so only a shorter `b` can be read back.
+    #[total]
+    pub fn var(&mut self, b: &[u8]) -> &mut Writer
+        ensures written { result.old ≡ self.old ++ specs.big_endian 4 (length b.now % 2 ^ 32) ++ b.now }
+        ensures lent { self.new ≡ result.new }
+    {
+        self.u32((b.len() as u64 % (1 << 32)) as u32);
         self.bytes(b)
     }
 
-    pub fn finish(&mut self) -> Vec<u8> {
+    #[total]
+    pub fn finish(&mut self) -> Vec<u8>
+        ensures { result ≡ self.old }
+    {
         std::mem::take(&mut self.out)
     }
 }
 
+#[derive(Drop)]
 pub struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
+    input: &'a [u8],
+    next: usize,
+    ghost within: { next ≤ length input.now },
+}
+
+impl<'a> Model for Reader<'a> {
+    ghost Value = { List ℕ };
+    ghost Reader = { λ input next. drop next input.now };
 }
 
 impl<'a> Reader<'a> {
-    /// `None` unless `data` starts with `tag`.
-    pub fn new(data: &'a [u8], tag: u8) -> Option<Reader<'a>> {
-        if data.first() != Some(&tag) {
+    /// `None` unless `input` starts with `tag`.
+    #[total]
+    pub fn new(input: &'a [u8], tag: u8) -> Option<Reader<'a>>
+        ensures some { (rest : List ℕ) → result ≡ Some rest → input.now ≡ tag ∷ rest }
+        ensures none { result ≡ None → (rest : List ℕ) → input.now ≢ tag ∷ rest }
+    {
+        if input.len() == 0 || input[0] != tag {
             return None;
         }
-        Some(Reader { data, pos: 1 })
+        Some(Reader { input, next: 1 })
     }
 
-    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        if self.data.len() - self.pos < n {
+    #[total]
+    pub fn take(&mut self, n: usize) -> Option<&'a [u8]>
+        ensures some { (s : _) → result ≡ Some s → (length s.now ≡ n) × (self.old ≡ s.now ++ self.new) }
+        ensures none { result ≡ None → (length self.old < n) × (self.new ≡ self.old) }
+    {
+        if self.input.len() - self.next < n {
             return None;
         }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.input[self.next..self.next + n];
+        self.next += n;
         Some(s)
     }
 
-    pub fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+    #[total]
+    pub fn array<const N: usize>(&mut self) -> Option<[u8; N]>
+        ensures some { (s : _) → result ≡ Some s → (length s ≡ N) × (self.old ≡ s ++ self.new) }
+        ensures none { result ≡ None → (length self.old < N) × (self.new ≡ self.old) }
+    {
         self.take(N)?.try_into().ok()
     }
 
-    pub fn u32(&mut self) -> Option<u32> {
+    #[total]
+    pub fn u32(&mut self) -> Option<u32>
+        ensures some { (v : ℕ) → result ≡ Some v → self.old ≡ specs.big_endian 4 v ++ self.new }
+        ensures none { result ≡ None → (length self.old < 4) × (self.new ≡ self.old) }
+    {
         Some(u32::from_be_bytes(self.array::<4>()?))
     }
 
-    pub fn u64(&mut self) -> Option<u64> {
+    #[total]
+    pub fn u64(&mut self) -> Option<u64>
+        ensures some { (v : ℕ) → result ≡ Some v → self.old ≡ specs.big_endian 8 v ++ self.new }
+        ensures none { result ≡ None → (length self.old < 8) × (self.new ≡ self.old) }
+    {
         Some(u64::from_be_bytes(self.array::<8>()?))
     }
 
-    pub fn var(&mut self) -> Option<&'a [u8]> {
-        let n = self.u32()? as usize;
-        self.take(n)
+    #[total]
+    pub fn var(&mut self) -> Option<&'a [u8]>
+        ensures some { (s : _) → result ≡ Some s → self.old ≡ specs.var s.now ++ self.new }
+        ensures none { result ≡ None → (s rest : List ℕ) → length s < 2 ^ 32 → self.old ≢ specs.var s ++ rest }
+    {
+        let n = self.u32()?;
+        self.take(n as usize)
     }
 
     /// A count of items that each take at least `min_item` bytes, refused
     /// if the rest of the input cannot hold them.
-    pub fn count(&mut self, min_item: usize) -> Option<usize> {
+    #[total]
+    pub fn count(&mut self, min_item: usize) -> Option<usize>
+        ensures some { (n : ℕ) → result ≡ Some n → (self.old ≡ specs.big_endian 4 n ++ self.new) × (n * min_item ≤ length self.new) }
+        ensures none { result ≡ None → (n : ℕ) (rest : List ℕ) → n < 2 ^ 32 → self.old ≡ specs.big_endian 4 n ++ rest → length rest < n * min_item }
+    {
         let n = self.u32()? as usize;
-        if n.checked_mul(min_item)? > self.data.len() - self.pos {
+        let left = self.input.len() - self.next;
+        if n.checked_mul(min_item)? > left {
             return None;
         }
         Some(n)
     }
 
-    pub fn end(&self) -> Option<()> {
-        if self.pos == self.data.len() { Some(()) } else { None }
+    /// `Some` exactly when every byte has been read.
+    #[total]
+    pub fn end(&self) -> Option<()>
+        ensures { result ≡ Some tt ↔ self.now ≡ [] }
+    {
+        if self.next == self.input.len() { Some(()) } else { None }
     }
 }
 

@@ -1,0 +1,61 @@
+//! Encoding and then decoding is the identity, and nothing is left over. These
+//! are theorems for every input: they follow from the contracts in `wire`
+//! alone.
+
+#![dialect(Rattle)]
+
+use crate::wire::{Reader, Writer};
+
+#[total]
+pub fn u32_roundtrip(tag: u8, v: u32) -> Option<u32>
+    ensures { result ≡ Some v }
+{
+    let mut w = Writer::new(tag);
+    w.u32(v);
+    let b = w.finish();
+    let mut r = Reader::new(&b, tag)?;
+    let read = r.u32()?;
+    r.end()?;
+    Some(read)
+}
+
+#[total]
+pub fn u64_roundtrip(tag: u8, v: u64) -> Option<u64>
+    ensures { result ≡ Some v }
+{
+    let mut w = Writer::new(tag);
+    w.u64(v);
+    let b = w.finish();
+    let mut r = Reader::new(&b, tag)?;
+    let read = r.u64()?;
+    r.end()?;
+    Some(read)
+}
+
+#[total]
+pub fn var_roundtrip(tag: u8, s: &[u8]) -> Option<Vec<u8>>
+    requires { length s.now < 2 ^ 32 }
+    ensures { result ≡ Some s.now }
+{
+    let mut w = Writer::new(tag);
+    w.var(s);
+    let b = w.finish();
+    let mut r = Reader::new(&b, tag)?;
+    let read = r.var()?;
+    r.end()?;
+    let mut out = Vec::new();
+    out.extend_from_slice(read);
+    Some(out)
+}
+
+/// A message under one tag is never read under another.
+#[total]
+pub fn is_refused(written: u8, read: u8, body: &[u8]) -> bool
+    requires { written ≢ read }
+    ensures { result ≡ true }
+{
+    let mut w = Writer::new(written);
+    w.bytes(body);
+    let b = w.finish();
+    Reader::new(&b, read).is_none()
+}

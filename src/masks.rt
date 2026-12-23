@@ -1,0 +1,34 @@
+//! Branch-free operations on secrets, with their contracts proved. The
+//! contracts say what the functions return. They say nothing about timing,
+//! which `ct` measures.
+
+#![dialect(Rattle)]
+
+/// Compares in time that depends only on the lengths, which are public.
+#[total]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff = std::hint::black_box(diff | (a[i] ^ b[i]));
+    }
+    diff == 0
+}
+
+/// `a` if `bit`, else `b`, by masking: no branch or index on `bit`.
+#[total]
+pub fn select(bit: bool, a: &[u8], b: &[u8]) -> Vec<u8>
+    requires { length a.now ≡ length b.now }
+    ensures { result ≡ cond bit a.now b.now }
+{
+    let mask = (bit as u8).wrapping_neg();
+    let mut out = Vec::with_capacity(a.len());
+    for i in 0..a.len() {
+        out.push((a[i] & mask) | (b[i] & !mask));
+    }
+    out
+}

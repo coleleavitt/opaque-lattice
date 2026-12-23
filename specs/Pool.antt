@@ -1,0 +1,48 @@
+-- Pool's online phase for one limb (Figures 3 and 4 of eprint 2025/1816), as
+-- arithmetic. `p` and `d` stand for the paper's p and Δ, and q = p * d. A
+-- subtraction adds the modulus first, since ℕ stops at 0.
+
+from RattleGenerated.Prelude use Bool, List, [], cond, true, false, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌
+
+-- bbar' : the client's correction, from its `c_sum` and its choice in the 1-of-Δ OT.
+abbrev pub correction : (d c choice : ℕ) → ℕ
+correction d c choice = (c % d + d - choice) % d
+
+-- y_k : what the server answers at `k`, from its sum `atil` and its masks r'.
+abbrev pub reply : (p d atil corrected : ℕ) (masks : ℕ → ℕ) (k : ℕ) → ℕ
+reply p d atil corrected masks k =
+    ((atil + p * d - k) % (p * d) / d + masks ((k + d - corrected % d) % d)) % p
+
+-- z : what the client makes of the one y that it can unmask.
+abbrev pub unmask : (p d c mask y : ℕ) → ℕ
+unmask p d c mask y = (y + 2 * p - mask - (c - c % d) / d % p) % p
+
+-- <a, sk>, not reduced.
+abbrev pub inner : List ℕ → List Bool → ℕ
+inner (a ∷ xs) (bit ∷ sk) = cond bit a 0 + inner xs sk
+inner _ _ = 0
+
+-- The random OT value that belongs to each bit.
+abbrev pub chosen : List Bool → (r0 r1 : List ℕ) → List ℕ
+chosen (bit ∷ bits) (x ∷ r0) (y ∷ r1) = cond bit y x ∷ chosen bits r0 r1
+chosen _ _ _ = []
+
+-- c_sum, not reduced: the sum of -r over the values that the client knows the server may hold.
+abbrev pub negated_sum : (q : ℕ) → List ℕ → ℕ
+negated_sum q [] = 0
+negated_sum q (r ∷ rs) = (q - r % q) % q + negated_sum q rs
+
+-- e : the client's masked elements.
+abbrev pub masked : (q : ℕ) → (xs known hidden : List ℕ) → List ℕ
+masked q (a ∷ xs) (r ∷ known) (h ∷ hidden) = (a % q + (q - r % q) % q + h % q) % q ∷ masked q xs known hidden
+masked q _ _ _ = []
+
+-- The server's sum, not reduced.
+abbrev pub opened_sum : (q : ℕ) → (es : List ℕ) → List Bool → (rs : List ℕ) → ℕ
+opened_sum q (e ∷ es) (bit ∷ sk) (r ∷ rs) = (cond bit 1 0 * (e % q) + q - r % q) % q + opened_sum q es sk rs
+opened_sum q _ _ _ = 0
+
+-- bbar : the bits that the server sends when it pairs, b XOR sk.
+abbrev pub flipped : (bits sk : List Bool) → List Bool
+flipped (b ∷ bits) (s ∷ sk) = cond b (cond s false true) s ∷ flipped bits sk
+flipped _ _ = []

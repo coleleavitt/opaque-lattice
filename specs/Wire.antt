@@ -1,0 +1,6 @@
+from RattleGenerated.Prelude use List, length, ℕ, ◌++◌
+pub from Rattle.core.specs.Numbers.Bits use big_endian
+
+-- A string as `Writer.var` writes it.
+abbrev pub var : List ℕ → List ℕ
+var s = big_endian 4 (length s) ++ s

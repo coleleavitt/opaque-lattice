@@ -3,6 +3,8 @@
 use crate::sha512::{BLOCK_LEN, Sha512};
 use crate::zeroize::wipe;
 
+pub use crate::masks::ct_eq;
+
 /// Used in place, since a move would leave a copy of the keyed state on the stack.
 pub struct HmacSha512 {
     inner: Sha512,
@@ -59,16 +61,4 @@ pub fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
     let mut out = [0u8; 64];
     m.finish(&mut out);
     out
-}
-
-/// Compares in time that depends only on the lengths, which are public.
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff = std::hint::black_box(diff | (a[i] ^ b[i]));
-    }
-    diff == 0
 }

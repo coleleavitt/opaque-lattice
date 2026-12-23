@@ -1,0 +1,131 @@
+//! Pool's request message: its elements of `Z_Q` packed at 12 bits, and its
+//! corrections packed at 4 bits. `Request::from_bytes` undoes
+//! `Request::to_bytes` for every request that Pool sends, which
+//! `request_roundtrip` states and the proved build checks.
+
+#![dialect(Rattle)]
+
+use crate::pool::{LIMBS, N};
+use crate::wire::{Reader, Writer, tag};
+
+ghost { from Rattle.opaque_lattice.specs use IsPoolRequest, pack12, pack4, pool_request, unpack12, unpack4 };
+
+/// Two elements in three bytes. An odd last element is paired with 0.
+#[total]
+pub fn pack_12(e: &[u32]) -> Vec<u8>
+    ensures { result ≡ pack12 e.now }
+{
+    let mut out = Vec::with_capacity(e.len());
+    let mut i = 0;
+    while i < e.len() {
+        let a = e[i];
+        let b = if i + 1 < e.len() { e[i + 1] } else { 0 };
+        out.push((a % 256) as u8);
+        out.push((a / 256 % 256) as u8 | (b % 16 * 16) as u8);
+        out.push((b / 16 % 256) as u8);
+        i += 2;
+    }
+    out
+}
+
+/// A last group of fewer than three bytes is left out.
+#[total]
+pub fn unpack_12(b: &[u8]) -> Vec<u32>
+    ensures { result ≡ unpack12 b.now }
+{
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i + 2 < b.len() {
+        out.push(b[i] as u32 + b[i + 1] as u32 % 16 * 256);
+        out.push(b[i + 1] as u32 / 16 + b[i + 2] as u32 * 16);
+        i += 3;
+    }
+    out
+}
+
+/// Two values in a byte, the first in the low half.
+#[total]
+pub fn pack_4(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ pack4 v.now }
+{
+    let mut out = Vec::with_capacity(v.len());
+    let mut i = 0;
+    while i + 1 < v.len() {
+        out.push(v[i] | v[i + 1] % 16 * 16);
+        i += 2;
+    }
+    out
+}
+
+#[total]
+pub fn unpack_4(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ unpack4 b.now }
+{
+    let mut out = Vec::with_capacity(b.len());
+    for &x in b {
+        out.push(x % 16);
+        out.push(x / 16);
+    }
+    out
+}
+
+#[derive(Drop)]
+pub struct Request {
+    pub ctr: u64,
+    pub e: Vec<u32>,
+    pub bbar_prime: [u8; LIMBS],
+}
+
+impl Request {
+    /// `ctr`, then the elements packed at 12 bits, then the corrections
+    /// packed at 4 bits.
+    #[total]
+    pub fn to_bytes(&self) -> Vec<u8>
+        ensures { result ≡ pool_request types.wire-tag-POOL_REQUEST self.now.ctr (pack12 self.now.e) (pack4 self.now.bbar_prime) }
+    {
+        let mut w = Writer::new(tag::POOL_REQUEST);
+        w.u64(self.ctr);
+        w.bytes(&pack_12(&self.e));
+        w.bytes(&pack_4(&self.bbar_prime));
+        w.finish()
+    }
+
+    #[total]
+    pub fn from_bytes(b: &[u8]) -> Option<Request>
+        ensures some {
+            (r : _) → result ≡ Some r → (packed corrections : List ℕ)
+                × (length packed ≡ types.pool-N * types.pool-LIMBS * 3 / 2)
+                × (length corrections ≡ types.pool-LIMBS / 2)
+                × (b.now ≡ pool_request types.wire-tag-POOL_REQUEST r.ctr packed corrections)
+                × (r.e ≡ unpack12 packed)
+                × (r.bbar_prime ≡ unpack4 corrections)
+        }
+        ensures none {
+            result ≡ None → (ctr : ℕ) (packed corrections : List ℕ)
+                → length packed ≡ types.pool-N * types.pool-LIMBS * 3 / 2
+                → length corrections ≡ types.pool-LIMBS / 2
+                → b.now ≢ pool_request types.wire-tag-POOL_REQUEST ctr packed corrections
+        }
+    {
+        let mut r = Reader::new(b, tag::POOL_REQUEST)?;
+        let ctr = r.u64()?;
+        let packed = r.take(N * LIMBS * 3 / 2)?;
+        let corrections = r.take(LIMBS / 2)?;
+        r.end()?;
+        let e = unpack_12(packed);
+        let bbar_prime = unpack_4(corrections).as_slice().try_into().ok()?;
+        Some(Request { ctr, e, bbar_prime })
+    }
+}
+
+/// Decoding an encoded request gives the same request, if it has as many
+/// elements as Pool's have, each below `Q = 2^12`, and corrections below
+/// `DELTA = 16`.
+#[total]
+pub fn request_roundtrip(r: &Request) -> Option<Request>
+    requires { length r.now.e ≡ types.pool-N * types.pool-LIMBS }
+    requires { IsPoolRequest r.now.e r.now.bbar_prime }
+    ensures { result ≡ Some r.now }
+{
+    Request::from_bytes(&r.to_bytes())
+}

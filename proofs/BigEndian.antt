@@ -1,0 +1,44 @@
+-- Big-endian numbers can be read off the front of a list of bytes.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use big_endian
+from RattleGenerated.Prelude use
+    List, [], length, refl, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from native.Nat use div-div-eq-div-mul, div-eq_of_lt, div-one, pow-add
+from std.Path use ap, sym, ◌∙◌
+
+pub append_same : {A : Type 0} (a c : List A) {b d : List A} → length a ≡ length c → a ++ b ≡ c ++ d → (a ≡ c) × (b ≡ d)
+append_same [] [] _ same = (refl, same)
+append_same [] (_ ∷ c) l _ = absurd omega
+append_same (_ ∷ a) [] l _ = absurd omega
+append_same (x ∷ a) (y ∷ c) {b} {d} l same =
+    let rest : (a ≡ c) × (b ≡ d) = append_same a c omega cc in (grind_qf (rest.0), rest.1)
+
+pub length-big_endian : (count n : ℕ) → length (big_endian count n) ≡ count
+length-big_endian zero n = refl
+length-big_endian (suc count) n = grind_qf (length-big_endian count n)
+
+next_power : (count : ℕ) → 2 ^ (8 * suc count) ≡ 2 ^ (8 * count) * 256
+next_power count =
+    let eight : 8 * suc count ≡ 8 * count + 8 = omega in
+    ap (λ e. 2 ^ e) eight ∙ pow-add 2 (8 * count) 8
+
+pub big_endian-same : (count n m : ℕ) → n / 2 ^ (8 * count) ≡ m / 2 ^ (8 * count)
+    → big_endian count n ≡ big_endian count m → n ≡ m
+big_endian-same zero n m high _ = sym (div-one n) ∙ high ∙ div-one m
+big_endian-same (suc count) n m high same =
+    let K : ℕ = 2 ^ (8 * count) in
+    let above : n / K / 256 ≡ m / K / 256 =
+        div-div-eq-div-mul n K 256 ∙ ap (λ d. n / d) (sym (next_power count))
+        ∙ high ∙ ap (λ d. m / d) (next_power count) ∙ sym (div-div-eq-div-mul m K 256) in
+    let byte : n / K % 256 ≡ m / K % 256 = cc in
+    let both : n / K ≡ m / K = omega only (above, byte) in
+    big_endian-same count n m both cc
+
+-- What a big-endian number is followed by, and the number itself, can be read off the bytes.
+pub big_endian-front : (count n m : ℕ) (b d : List ℕ) → n < 2 ^ (8 * count) → m < 2 ^ (8 * count)
+    → big_endian count n ++ b ≡ big_endian count m ++ d → (n ≡ m) × (b ≡ d)
+big_endian-front count n m b d small small' same =
+    let parts = append_same (big_endian count n) (big_endian count m)
+        (length-big_endian count n ∙ sym (length-big_endian count m)) same in
+    (big_endian-same count n m (div-eq_of_lt small ∙ sym (div-eq_of_lt small')) (parts.0), parts.1)

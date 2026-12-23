@@ -22,6 +22,13 @@
 //!   correction per limb, and the server answers with `DELTA` elements of
 //!   `Z_P` per limb, of which the client can unmask exactly one.
 //!
+//! # What is proved
+//!
+//! `pool_limb` has the online arithmetic and `pool_request` the packing, both
+//! with contracts. `pool_limb::one_limb` runs both parties and is proved to give
+//! the PRF. This file adds the hashing, the OTs and the loops over limbs, which
+//! rest on tests.
+//!
 //! # Security: semi-honest only
 //!
 //! The paper proves security against semi-honest clients and servers. A
@@ -33,7 +40,9 @@
 //! useful where clients are semi-honest, such as private set intersection.
 
 use crate::wire::{Reader, Writer, tag};
-use crate::{keccak, ot, rng, zeroize};
+use crate::{keccak, ot, pool_limb, rng, zeroize};
+
+pub use crate::pool_request::Request;
 
 pub const N: usize = 482;
 pub const Q: u32 = 1 << 12;
@@ -79,15 +88,32 @@ pub fn eval(key: &ServerKey, t: &[u8], x: &[u8]) -> [u8; LIMBS] {
 }
 
 pub fn eval_vectors(key: &ServerKey, a: &[u32]) -> [u8; LIMBS] {
+    assert!(key.sk.len() == N);
     let mut out = [0u8; LIMBS];
     for j in 0..LIMBS {
-        let mut acc = 0u32;
-        for i in 0..N {
-            acc += a[j * N + i] * key.sk[i] as u32;
-        }
-        out[j] = ((acc % Q) / DELTA) as u8;
+        let row = limb(a, j);
+        assert!(row.len() == key.sk.len());
+        out[j] = pool_limb::evaluate(row, &key.sk);
     }
     out
+}
+
+/// The elements of limb `j`, of values that are kept limb by limb.
+fn limb(values: &[u32], j: usize) -> &[u32] {
+    &values[j * N..(j + 1) * N]
+}
+
+/// The random OT values of evaluation `ctr` for every position, limb by limb.
+/// Position `i` has the seed `seed(i)`.
+fn rot_table<'a>(seed: impl Fn(usize) -> &'a [u8; 32], ctr: u64) -> Vec<u32> {
+    let mut table = vec![0u32; N * LIMBS];
+    for i in 0..N {
+        let r = rot_values(seed(i), ctr);
+        for j in 0..LIMBS {
+            table[j * N + i] = r[j];
+        }
+    }
+    table
 }
 
 /// The random OT value `r_{c,i}` for every limb of evaluation `ctr`.
@@ -157,7 +183,8 @@ pub fn pair(key: &ServerKey) -> (ClientPairing, ServerPairing, usize) {
     let wire = 64 + req.to_bytes().len() + resp.to_bytes().len() + N / 8 + 1;
     let got = ot::receiver_finish(st, &resp).expect("valid OT response");
     let server_seeds: Vec<[u8; 32]> = got.iter().map(|g| g.as_slice().try_into().unwrap()).collect();
-    let bbar: Vec<bool> = (0..N).map(|i| b[i] ^ key.sk[i]).collect();
+    assert!(b.len() == key.sk.len());
+    let bbar = pool_limb::flip(&b, &key.sk);
     (ClientPairing { seeds, bbar, ctr: 0 }, ServerPairing { b, seeds: server_seeds, ctr: 0 }, wire)
 }
 
@@ -201,51 +228,6 @@ pub fn preprocess() -> (ClientPre, ServerPre, usize) {
 }
 
 // ---------------- online ----------------
-
-pub struct Request {
-    pub ctr: u64,
-    pub e: Vec<u32>,
-    pub bbar_prime: [u8; LIMBS],
-}
-
-impl Request {
-    /// `ctr`, then the elements packed at 12 bits, then the corrections
-    /// packed at 4 bits.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut packed = Vec::with_capacity(self.e.len() * 3 / 2 + 1);
-        for pair in self.e.chunks(2) {
-            let a = pair[0];
-            let b = if pair.len() == 2 { pair[1] } else { 0 };
-            packed.push(a as u8);
-            packed.push((a >> 8) as u8 | (b << 4) as u8);
-            packed.push((b >> 4) as u8);
-        }
-        let mut corr = [0u8; LIMBS / 2];
-        for j in 0..LIMBS / 2 {
-            corr[j] = self.bbar_prime[2 * j] | self.bbar_prime[2 * j + 1] << 4;
-        }
-        Writer::new(tag::POOL_REQUEST).u64(self.ctr).bytes(&packed).bytes(&corr).finish()
-    }
-
-    pub fn from_bytes(b: &[u8]) -> Option<Request> {
-        let mut r = Reader::new(b, tag::POOL_REQUEST)?;
-        let ctr = r.u64()?;
-        let packed = r.take(N * LIMBS * 3 / 2)?;
-        let corr = r.array::<{ LIMBS / 2 }>()?;
-        r.end()?;
-        let mut e = Vec::with_capacity(N * LIMBS);
-        for c in packed.chunks(3) {
-            e.push(c[0] as u32 | (c[1] as u32 & 15) << 8);
-            e.push((c[1] >> 4) as u32 | (c[2] as u32) << 4);
-        }
-        let mut bbar_prime = [0u8; LIMBS];
-        for j in 0..LIMBS / 2 {
-            bbar_prime[2 * j] = corr[j] & 15;
-            bbar_prime[2 * j + 1] = corr[j] >> 4;
-        }
-        Some(Request { ctr, e, bbar_prime })
-    }
-}
 
 pub struct Response {
     pub y: [[u8; DELTA as usize]; LIMBS],
@@ -307,22 +289,23 @@ pub fn request(pairing: &mut ClientPairing, pre: ClientPre, t: &[u8], x: &[u8]) 
 pub fn request_vectors(pairing: &mut ClientPairing, pre: ClientPre, a: &[u32]) -> (ClientState, Request) {
     let ctr = pairing.ctr;
     pairing.ctr += 1;
-    let mut e = vec![0u32; N * LIMBS];
+    let mut r0 = rot_table(|i| &pairing.seeds[i][0], ctr);
+    let mut r1 = rot_table(|i| &pairing.seeds[i][1], ctr);
+    let mut e = Vec::with_capacity(N * LIMBS);
     let mut c_sum = [0u32; LIMBS];
-    for i in 0..N {
-        let r0 = rot_values(&pairing.seeds[i][0], ctr);
-        let r1 = rot_values(&pairing.seeds[i][1], ctr);
-        let (known, hidden) = if pairing.bbar[i] { (r1, r0) } else { (r0, r1) };
-        for j in 0..LIMBS {
-            let c = (Q - known[j]) % Q;
-            e[j * N + i] = (a[j * N + i] + c + hidden[j]) % Q;
-            c_sum[j] = (c_sum[j] + c) % Q;
-        }
-    }
     let mut bbar_prime = [0u8; LIMBS];
     for j in 0..LIMBS {
-        bbar_prime[j] = ((c_sum[j] % DELTA + DELTA - pre.bprime[j] as u32) % DELTA) as u8;
+        let (row, x0, x1) = (limb(a, j), limb(&r0, j), limb(&r1, j));
+        assert!(pairing.bbar.len() == row.len() && x0.len() == row.len() && x1.len() == row.len());
+        let known = pool_limb::choose(&pairing.bbar, x0, x1);
+        let hidden = pool_limb::choose(&pairing.bbar, x1, x0);
+        let (c, masked) = pool_limb::mask_elements(row, &known, &hidden);
+        e.extend_from_slice(&masked);
+        c_sum[j] = c;
+        bbar_prime[j] = pool_limb::correct(c, pre.bprime[j]);
     }
+    zeroize::wipe(&mut r0);
+    zeroize::wipe(&mut r1);
     (ClientState { c_sum, rprime: pre.rprime }, Request { ctr, e, bbar_prime })
 }
 
@@ -333,33 +316,22 @@ pub fn blind_eval(key: &ServerKey, pairing: &mut ServerPairing, pre: ServerPre, 
         return None;
     }
     pairing.ctr += 1;
-    let mut sum = [0u32; LIMBS];
-    for i in 0..N {
-        let r = rot_values(&pairing.seeds[i], req.ctr);
-        let s = key.sk[i] as u32;
-        for j in 0..LIMBS {
-            let atil = (s * (req.e[j * N + i] % Q) + Q - r[j]) % Q;
-            sum[j] = (sum[j] + atil) % Q;
-        }
-    }
+    let mut r = rot_table(|i| &pairing.seeds[i], req.ctr);
     let mut y = [[0u8; DELTA as usize]; LIMBS];
     for j in 0..LIMBS {
-        for k in 0..DELTA {
-            let rounded = ((sum[j] + Q - k) % Q) / DELTA;
-            let mask = pre.rprime[j][((k + DELTA - req.bbar_prime[j] as u32 % DELTA) % DELTA) as usize] as u32;
-            y[j][k as usize] = ((rounded + mask) % P) as u8;
-        }
+        let (e, opened) = (limb(&req.e, j), limb(&r, j));
+        assert!(key.sk.len() == e.len() && opened.len() == e.len());
+        let sum = pool_limb::open_sum(e, &key.sk, opened);
+        y[j] = pool_limb::answer(sum, req.bbar_prime[j], &pre.rprime[j]);
     }
+    zeroize::wipe(&mut r);
     Some(Response { y })
 }
 
 pub fn finalize(state: ClientState, resp: &Response) -> [u8; LIMBS] {
     let mut z = [0u8; LIMBS];
     for j in 0..LIMBS {
-        let c = state.c_sum[j];
-        let y = resp.y[j][(c % DELTA) as usize] as u32;
-        let shift = (c - c % DELTA) / DELTA;
-        z[j] = ((y + 2 * P - state.rprime[j] as u32 - shift % P) % P) as u8;
+        z[j] = pool_limb::finish(state.c_sum[j], state.rprime[j], &resp.y[j]);
     }
     z
 }

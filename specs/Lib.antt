@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use List, Some, ℕ, ◌≡◌
+from native.List use get_elem?
+
+pub mod Pool
+pub mod PoolRequest
+pub mod Wire
+pub from Pool use *
+pub from PoolRequest use *
+pub from Wire use *
+
+-- Each item of the list satisfies `Holds`.
+abbrev pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every {A} Holds items = (i : ℕ) (x : A) → get_elem? items i ≡ Some x → Holds x

@@ -14,6 +14,7 @@
 //! cannot choose the matrix. `H` binds the session id and the OT's index, so
 //! keys cannot be moved between instances.
 
+use crate::masks::select;
 use crate::wire::{Reader, Writer, tag};
 use crate::{keccak, mlkem, rng, zeroize};
 use mlkem::{CT_LEN, DK_LEN, EK_LEN};
@@ -119,12 +120,6 @@ fn pad(sid: &[u8; 32], index: usize, j: u8, ss: &[u8; 32], ct: &[u8; CT_LEN], le
     let mut out = vec![0u8; len];
     s.squeeze(&mut out);
     out
-}
-
-/// `a` if `bit`, else `b`, by masking: no branch or index on `bit`.
-fn select(bit: bool, a: &[u8], b: &[u8]) -> Vec<u8> {
-    let mask = (bit as u8).wrapping_neg();
-    a.iter().zip(b.iter()).map(|(x, y)| (x & mask) | (y & !mask)).collect()
 }
 
 pub fn receiver_request(setup: &Setup, choices: &[bool]) -> (ReceiverState, Request) {

@@ -1,0 +1,96 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.opaque_lattice.crate.given use
+    masks-ct_eq-given, masks-select-given, pool_limb-answer-given, pool_limb-choose-given, pool_limb-evaluate-given,
+    pool_limb-flip-given, pool_limb-mask_elements-given, pool_limb-open_sum-given, pool_request-pack_12-given,
+    pool_request-pack_4-given, pool_request-unpack_12-given, pool_request-unpack_4-given, wipe-wipe-given
+from Rattle.opaque_lattice.specs use
+    Every, chosen, flipped, inner, masked, negated_sum, opened_sum, pack12, pack4, reply, unpack12, unpack4
+from RattleGenerated.Prelude use
+    cond, drop, length, take, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌↔◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+abbrev pub wipe-wipe {𝓁} : (g : _) → wipe-wipe-given {𝓁, _} g
+wipe-wipe g = record {
+  loop-x = λ now.
+    (length now.x-iterator.rest.new ≡ length now.x-iterator.rest.old)
+    × (Every g.T-Default.is_default now.x-iterator.rest.new → Every g.T-Default.is_default now.x-iterator-initial.rest.new);
+}
+
+abbrev pub masks-ct_eq {𝓁} : masks-ct_eq-given {𝓁, _}
+masks-ct_eq = record {
+  loop-i = λ now. (now.i ≤ length now.a.now) × (length now.a.now ≡ length now.b.now) × (((now.diff ≡ 0) × (drop now.i now.a.now ≡ drop now.i now.b.now)) ↔ (now.a.now ≡ now.b.now));
+}
+
+abbrev pub masks-select {𝓁} : masks-select-given {𝓁, _}
+masks-select = record {
+  loop-i = λ now. (now.i ≤ length now.a.now) × (now.out ≡ take now.i (cond now.bit now.a.now now.b.now));
+}
+
+abbrev pub pool_request-pack_12 {𝓁} : pool_request-pack_12-given {𝓁, _}
+pool_request-pack_12 = record {
+  loop-i = λ now. now.out ++ pack12 (drop now.i now.e.now) ≡ pack12 now.e.now;
+  loop-i-measure = λ now. length now.e - now.i;
+}
+
+abbrev pub pool_request-unpack_12 {𝓁} : pool_request-unpack_12-given {𝓁, _}
+pool_request-unpack_12 = record {
+  loop-i = λ now. (now.i ≤ length now.b.now) × (now.out ++ unpack12 (drop now.i now.b.now) ≡ unpack12 now.b.now);
+  loop-i-measure = λ now. length now.b - now.i;
+}
+
+abbrev pub pool_request-pack_4 {𝓁} : pool_request-pack_4-given {𝓁, _}
+pool_request-pack_4 = record {
+  loop-i = λ now. (now.i ≤ length now.v.now) × (now.out ++ pack4 (drop now.i now.v.now) ≡ pack4 now.v.now);
+  loop-i-measure = λ now. length now.v - now.i;
+}
+
+abbrev pub pool_request-unpack_4 {𝓁} : pool_request-unpack_4-given {𝓁, _}
+pool_request-unpack_4 = record {
+  loop-x = λ now. now.out ++ unpack4 now.x-iterator ≡ unpack4 now.b.now;
+}
+
+abbrev pub pool_limb-flip {𝓁} : pool_limb-flip-given {𝓁, _}
+pool_limb-flip = record {
+  loop-i = λ now. (now.i ≤ length now.bits.now)
+    × (length now.out ≡ now.i) × (now.out ++ flipped (drop now.i now.bits.now) (drop now.i now.sk.now) ≡ flipped now.bits.now now.sk.now);
+}
+
+abbrev pub pool_limb-choose {𝓁} : pool_limb-choose-given {𝓁, _}
+pool_limb-choose = record {
+  loop-i = λ now. (now.i ≤ length now.bits.now)
+    × (length now.out ≡ now.i) × (now.out ++ chosen (drop now.i now.bits.now) (drop now.i now.r0.now) (drop now.i now.r1.now)
+        ≡ chosen now.bits.now now.r0.now now.r1.now);
+}
+
+abbrev pub pool_limb-mask_elements {𝓁} : pool_limb-mask_elements-given {𝓁, _}
+pool_limb-mask_elements = record {
+  loop-i = λ now. (now.i ≤ length now.a.now)
+    × (now.c_sum < 4096)
+    × ((now.c_sum + negated_sum 4096 (drop now.i now.known.now)) % 4096 ≡ negated_sum 4096 now.known.now % 4096)
+    × (length now.e ≡ now.i)
+    × (now.e ++ masked 4096 (drop now.i now.a.now) (drop now.i now.known.now) (drop now.i now.hidden.now)
+        ≡ masked 4096 now.a.now now.known.now now.hidden.now);
+}
+
+abbrev pub pool_limb-open_sum {𝓁} : pool_limb-open_sum-given {𝓁, _}
+pool_limb-open_sum = record {
+  loop-i = λ now. (now.i ≤ length now.e.now)
+    × (now.sum < 4096)
+    × ((now.sum + opened_sum 4096 (drop now.i now.e.now) (drop now.i now.sk.now) (drop now.i now.r.now)) % 4096
+        ≡ opened_sum 4096 now.e.now now.sk.now now.r.now % 4096);
+}
+
+abbrev pub pool_limb-evaluate {𝓁} : pool_limb-evaluate-given {𝓁, _}
+pool_limb-evaluate = record {
+  loop-i = λ now. (now.i ≤ length now.a.now)
+    × (now.sum < 4096)
+    × ((now.sum + inner (drop now.i now.a.now) (drop now.i now.sk.now)) % 4096 ≡ inner now.a.now now.sk.now % 4096);
+}
+
+abbrev pub pool_limb-answer {𝓁} : pool_limb-answer-given {𝓁, _}
+pool_limb-answer = record {
+  loop-k = λ now. (length now.y ≡ 16)
+    × ((k : ℕ) → k < now.k → get_or now.y k 0 ≡ reply 256 16 now.sum now.corrected (λ i. get_or now.masks.now i 0) k);
+}

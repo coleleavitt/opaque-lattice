@@ -1,14 +1,9 @@
-//! Wiping secrets. A write of zeros followed by `black_box` of the buffer,
-//! so the compiler cannot drop the writes as dead stores. This is the
+//! Wiping secrets. `wipe` writes zeros and then calls `black_box` on the
+//! buffer, so the compiler cannot drop the writes as dead stores. This is the
 //! approach of the `zeroize` crate without its volatile writes, which would
 //! need `unsafe` and break the proved build.
 
-pub fn wipe<T: Copy + Default>(buf: &mut [T]) {
-    for x in buf.iter_mut() {
-        *x = T::default();
-    }
-    std::hint::black_box(buf);
-}
+pub use crate::wipe::wipe;
 
 /// A byte array that wipes itself when dropped.
 pub struct Secret<const N: usize>(pub [u8; N]);

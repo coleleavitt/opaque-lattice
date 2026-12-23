@@ -1,0 +1,16 @@
+//! The write that wipes a secret, with its contract proved: afterwards every
+//! element is the type's default, and the length is the same. That the
+//! compiler keeps the writes is up to `black_box`, and no contract covers it.
+
+#![dialect(Rattle)]
+
+#[total]
+pub fn wipe<T: Copy + Default>(buf: &mut [T])
+    ensures length { length buf.new ≡ length buf.old }
+    ensures wiped { specs.Every T-Default.is_default buf.new }
+{
+    for x in buf.iter_mut() {
+        *x = T::default();
+    }
+    std::hint::black_box(buf);
+}

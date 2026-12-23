@@ -1,0 +1,161 @@
+-- Pool is correct: the client ends with floor(<a, sk> mod q / Δ), for every
+-- input, key and randomness. `finalize_recovers` is the last step of the
+-- protocol, and `sums_agree` the one before it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, inl, inr, length, not, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.opaque_lattice.specs.Pool use chosen, correction, flipped, inner, masked, negated_sum, opened_sum, reply, unmask
+from native.Nat use
+    add-mod, add-mod_right, add-mul-div_right, add-mul-mod_self_left, mod-add-div, mod-add-mod, mod-eq_of_lt, mod-lt,
+    mod-mod, mul-add-div_right, mul-div_cancel, mul-le-mul_right, div-add-mod', div-eq_of_lt
+from std.Path use ap, sym, ◌∙◌
+
+-- Rounding commutes with reduction: floor((x mod p * d) / d) = floor(x / d) mod p.
+pub div-of-mod : (p d x : ℕ) → 0 < p → 0 < d → x % (p * d) / d ≡ x / d % p
+div-of-mod p d x p_pos d_pos =
+    let t : ℕ = x % d in
+    let u : ℕ = x / d in
+    let w : ℕ = u % p in
+    let v : ℕ = u / p in
+    let t_small : t < d = mod-lt x d_pos in
+    let w_small : w < p = mod-lt u p_pos in
+    let above : u * d ≡ (v * p + w) * d = ap (λ n. n * d) (sym (div-add-mod' u p)) in
+    let parts : x ≡ (w * d + t) + p * d * v = omega only (sym (div-add-mod' x d), above) in
+    let below : (w + 1) * d ≤ p * d = mul-le-mul_right d omega in
+    let small : w * d + t < p * d = omega only (below, t_small) in
+    let reduced : x % (p * d) ≡ w * d + t =
+        ap (λ n. n % (p * d)) parts ∙ add-mul-mod_self_left (w * d + t) (p * d) v ∙ mod-eq_of_lt small in
+    ap (λ n. n / d) reduced ∙ mul-add-div_right d_pos w t ∙ ap (λ n. w + n) (div-eq_of_lt t_small) ∙ omega
+
+index_of : (d k choice : ℕ) → k < d → choice < d
+    → (k + d - (k + d - choice) % d % d) % d ≡ choice
+index_of d k choice k_small small =
+    let cases : (choice ≤ k) ⊎ (k < choice) = omega in
+    elim cases [
+      | inl le ↦
+          let shifted : k + d - choice ≡ (k - choice) + d = omega in
+          let first : (k + d - choice) % d % d ≡ k - choice =
+              mod-mod (k + d - choice) d ∙ ap (λ n. n % d) shifted ∙ add-mod_right (k - choice) d ∙ mod-eq_of_lt omega in
+          let second : k + d - (k - choice) ≡ choice + d = omega in
+          ap (λ n. (k + d - n) % d) first ∙ ap (λ n. n % d) second ∙ add-mod_right choice d ∙ mod-eq_of_lt small
+      | inr lt ↦
+          let first : (k + d - choice) % d % d ≡ k + d - choice = mod-mod (k + d - choice) d ∙ mod-eq_of_lt omega in
+          let second : k + d - (k + d - choice) ≡ choice = omega in
+          ap (λ n. (k + d - n) % d) first ∙ ap (λ n. n % d) second ∙ mod-eq_of_lt small
+    ]
+
+-- The server's mask at the client's index is the one that the client chose.
+pub index-is-choice : (d c choice : ℕ) → choice < d
+    → (c % d + d - correction d c choice % d) % d ≡ choice
+index-is-choice d c choice small = index_of d (c % d) choice (mod-lt c omega) small
+
+-- The client takes off the mask and the high part of `c`, all mod p.
+unmasks : (p S h r : ℕ) → r < p → (((S + h) % p + r) % p + 2 * p - r - h % p) % p ≡ S % p
+unmasks p S h r r_small =
+    let h_small : h % p < p = mod-lt h omega in
+    let left : ℕ = 2 * p - r - h % p in
+    let split : ((S + h) % p + r) % p + 2 * p - r - h % p ≡ ((S + h) % p + r) % p + left = omega in
+    let total : S + h + r + left ≡ S + p * (h / p + 2) = omega (mod-add-div h p) in
+    ap (λ n. n % p) split
+    ∙ mod-add-mod ((S + h) % p + r) p left
+    ∙ ap (λ n. n % p) add_assoc'
+    ∙ mod-add-mod (S + h) p (r + left)
+    ∙ ap (λ n. n % p) (omega only (total))
+    ∙ add-mul-mod_self_left S p (h / p + 2)
+  where
+    add_assoc' : {a b c : ℕ} → a + b + c ≡ a + (b + c)
+    add_assoc' = omega
+
+-- What the server rounds at the client's index: `s` and the high part of `c`.
+aligned : (q d s c : ℕ) → 0 < d → d ≤ q → ((s + c) % q + q - c % d) % q ≡ (s + c / d * d) % q
+aligned q d s c d_pos d_le =
+    let low : c % d < d = mod-lt c d_pos in
+    let split : (s + c) % q + q - c % d ≡ (s + c) % q + (q - c % d) = omega in
+    let total : s + c + (q - c % d) ≡ s + c / d * d + q = omega (div-add-mod' c d) in
+    ap (λ n. n % q) split ∙ mod-add-mod (s + c) q (q - c % d) ∙ ap (λ n. n % q) total ∙ add-mod_right (s + c / d * d) q
+
+-- For all p, Δ, sums and masks, `finalize` gives floor((s mod q) / Δ), with q = p * Δ.
+pub finalize_recovers : (p d s c choice : ℕ) (masks : ℕ → ℕ) → 0 < p → choice < d → masks choice < p
+    → unmask p d c (masks choice) (reply p d ((s + c) % (p * d)) (correction d c choice) masks (c % d))
+        ≡ s % (p * d) / d
+finalize_recovers p d s c choice masks p_pos choice_small mask_small =
+    let d_pos : 0 < d = omega in
+    let r : ℕ = masks choice in
+    let h : ℕ = c / d in
+    let d_le : 1 * d ≤ p * d = mul-le-mul_right d p_pos in
+    let index : masks ((c % d + d - correction d c choice % d) % d) ≡ r = ap masks (index-is-choice d c choice choice_small) in
+    let rounded : ((s + c) % (p * d) + p * d - c % d) % (p * d) / d ≡ (s / d + h) % p =
+        ap (λ n. n / d) (aligned (p * d) d s c d_pos omega)
+        ∙ div-of-mod p d (s + h * d) p_pos d_pos
+        ∙ ap (λ n. n % p) (add-mul-div_right s h d_pos) in
+    let answer : reply p d ((s + c) % (p * d)) (correction d c choice) masks (c % d) ≡ ((s / d + h) % p + r) % p =
+        ap (λ n. (n + masks ((c % d + d - correction d c choice % d) % d)) % p) rounded
+        ∙ ap (λ m. ((s / d + h) % p + m) % p) index in
+    let high : (c - c % d) / d ≡ h =
+        ap (λ n. n / d) (omega only (div-add-mod' c d)) ∙ mul-div_cancel h d_pos in
+    ap (λ y. (y + 2 * p - r - (c - c % d) / d % p) % p) answer
+    ∙ ap (λ n. (((s / d + h) % p + r) % p + 2 * p - r - n % p) % p) high
+    ∙ unmasks p (s / d) h r mask_small
+    ∙ sym (div-of-mod p d s p_pos d_pos)
+
+-- What the server opens where its key bit is 1: `a` and the client's share.
+opened_one : (q a share h : ℕ) → 0 < q
+    → (1 * ((a % q + share + h % q) % q % q) + q - h % q) % q ≡ (a + share) % q
+opened_one q a share h q_pos =
+    let h_small : h % q < q = mod-lt h q_pos in
+    let e : ℕ = a % q + share + h % q in
+    let split : 1 * (e % q % q) + q - h % q ≡ e % q % q + (q - h % q) = omega in
+    let total : e + (q - h % q) ≡ (a % q + share) + q = omega in
+    ap (λ n. n % q) split
+    ∙ mod-add-mod (e % q) q (q - h % q)
+    ∙ mod-add-mod e q (q - h % q)
+    ∙ ap (λ n. n % q) total
+    ∙ add-mod_right (a % q + share) q
+    ∙ mod-add-mod a q share
+
+-- And where it is 0: the client's share alone.
+opened_zero : (q e r : ℕ) → (0 * e + q - r) % q ≡ (0 + (q - r) % q) % q
+opened_zero q e r =
+    let left : 0 * e + q - r ≡ q - r = omega in
+    let right : (q - r) % q ≡ 0 + (q - r) % q = omega in
+    ap (λ n. n % q) left ∙ sym (mod-mod (q - r) q) ∙ ap (λ n. n % q) right
+
+-- One position, for each value of the server's two bits.
+one_position : (q a x y : ℕ) (b s : Bool) → 0 < q
+    → let bbar : Bool = cond b (cond s false true) s in
+      let share : ℕ = (q - cond bbar y x % q) % q in
+      (cond s 1 0 * ((a % q + share + cond bbar x y % q) % q % q) + q - cond b y x % q) % q ≡ (cond s a 0 + share) % q
+one_position q a x y true true q_pos = opened_one q a ((q - x % q) % q) y q_pos
+one_position q a x y false true q_pos = opened_one q a ((q - y % q) % q) x q_pos
+one_position q a x y true false q_pos = opened_zero q ((a % q + (q - y % q) % q + x % q) % q % q) (y % q)
+one_position q a x y false false q_pos = opened_zero q ((a % q + (q - x % q) % q + y % q) % q % q) (x % q)
+
+add-same : (q : ℕ) {a b c d : ℕ} → a % q ≡ b % q → c % q ≡ d % q → (a + c) % q ≡ (b + d) % q
+add-same q {a} {b} {c} {d} one two =
+    add-mod a c q ∙ ap (λ n. (n + c % q) % q) one ∙ ap (λ n. (b % q + n) % q) two ∙ sym (add-mod b d q)
+
+-- If each random OT gave the server the value of its bit `b`, its sum is <a, sk> plus the client's `c_sum`.
+pub sums_agree : (q : ℕ) (xs : List ℕ) (sk bits : List Bool) (r0 r1 : List ℕ) → 0 < q
+    → length sk ≡ length xs → length bits ≡ length xs → length r0 ≡ length xs → length r1 ≡ length xs
+    → opened_sum q (masked q xs (chosen (flipped bits sk) r0 r1) (chosen (flipped bits sk) r1 r0)) sk (chosen bits r0 r1) % q
+        ≡ (inner xs sk + negated_sum q (chosen (flipped bits sk) r0 r1)) % q
+sums_agree q [] [] [] [] [] q_pos _ _ _ _ = refl
+sums_agree q (a ∷ xs) (s ∷ sk) (b ∷ bits) (x ∷ r0) (y ∷ r1) q_pos l1 l2 l3 l4 =
+    let bbar : Bool = cond b (cond s false true) s in
+    let share : ℕ = (q - cond bbar y x % q) % q in
+    let I : ℕ = inner xs sk in
+    let C : ℕ = negated_sum q (chosen (flipped bits sk) r0 r1) in
+    let head = mod-mod (cond s 1 0 * ((a % q + share + cond bbar x y % q) % q % q) + q - cond b y x % q) q
+        ∙ one_position q a x y b s q_pos in
+    let tail = sums_agree q xs sk bits r0 r1 q_pos omega omega omega omega in
+    let order : (cond s a 0 + share) + (I + C) ≡ (cond s a 0 + I) + (share + C) = omega in
+    add-same q head tail ∙ ap (λ n. n % q) order
+sums_agree q [] (_ ∷ _) _ _ _ _ l1 _ _ _ = absurd omega
+sums_agree q [] [] (_ ∷ _) _ _ _ _ l2 _ _ = absurd omega
+sums_agree q [] [] [] (_ ∷ _) _ _ _ _ l3 _ = absurd omega
+sums_agree q [] [] [] [] (_ ∷ _) _ _ _ _ l4 = absurd omega
+sums_agree q (_ ∷ _) [] _ _ _ _ l1 _ _ _ = absurd omega
+sums_agree q (_ ∷ _) (_ ∷ _) [] _ _ _ _ l2 _ _ = absurd omega
+sums_agree q (_ ∷ _) (_ ∷ _) (_ ∷ _) [] _ _ _ _ l3 _ = absurd omega
+sums_agree q (_ ∷ _) (_ ∷ _) (_ ∷ _) (_ ∷ _) [] _ _ _ _ l4 = absurd omega

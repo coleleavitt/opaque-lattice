@@ -16,15 +16,27 @@ rattle-run --proved --build-only . # check the proofs: the crate gets a verdict
 ```
 
 `rattle-run` comes with Rattle's prebuilt toolchain. The sources are `.rt`
-files. `src/main.rt` puts them all in Rattle's Rust dialect
-(`#![dialect(Rust)]`), because no contracts are written yet: overflow and bad
-indexes panic instead of needing proofs. Any file can opt out with
-`#![dialect(Rattle)]` and take contracts and proofs.
+files. `src/main.rt` puts them in Rattle's Rust dialect
+(`#![dialect(Rust)]`), where overflow and bad indexes panic instead of needing
+proofs. A file can opt out with `#![dialect(Rattle)]` and take contracts, with
+definitions in `specs/` and proofs in `proofs/`.
 
 The proved build gets a verdict for the whole crate. For Rust-dialect code, that means Rattle proved
 there is no undefined behaviour (memory safety, no out-of-bounds access, no
-overflow UB). A dialect program can still panic, and no functional property
-is proved. The functional claims rest on the 572 tests.
+overflow UB). Such code can still panic. These files also have functional
+contracts, which the build proves for every input:
+
+| File | What is proved |
+|---|---|
+| `wipe` | Every element is the default afterwards, and the length is the same |
+| `masks` | `ct_eq` is true exactly for equal slices; `select` gives `a` or `b` |
+| `wire`, `wire_roundtrip` | Decoding undoes encoding; a wrong tag, short input and trailing bytes are refused |
+| `pool_request` | Pool's 12-bit and 4-bit packing, and the whole request, survive a roundtrip |
+| `pool_limb` | One limb of Pool, run by both parties, gives `floor((<a, sk> mod Q) / DELTA)`, if the OTs deliver what they should |
+
+`pool_limb` rests on `proofs/PoolCorrect.antt`, which proves the arithmetic for
+every `p` and `Δ`. No contract says anything about secrecy or timing. All other
+functional claims rest on the 578 tests.
 
 This started as a Rust crate. That crate's OPRF was not oblivious: it sent
 `SHA512(password)`. Its login also accepted anyone without a password
