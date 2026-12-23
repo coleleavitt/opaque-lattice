@@ -1,0 +1,14 @@
+# Reference papers: third-party copyright, kept locally only.
+*.pdf
+papers/
+papers_txt/
+pdfs/
+
+# Editor and agent state
+.idea/
+.gjc/
+.claude/
+
+# Stale captured output
+idk.log
+core.*
