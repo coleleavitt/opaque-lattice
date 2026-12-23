@@ -44,6 +44,25 @@ This started as a Rust crate. That crate's OPRF was not oblivious: it sent
 Rust crate's research notes and Prolog proofs. They describe constructions
 that are **not** in this repository; see `research/README.md`.
 
+## Try it: a login over the network
+
+```bash
+rattle-run --release --build-only -o opaque-demo .
+./opaque-demo demo server 127.0.0.1:7878 ./demo-state &
+./opaque-demo demo register 127.0.0.1:7878 alice 'correct horse battery staple'
+./opaque-demo demo login    127.0.0.1:7878 alice 'correct horse battery staple'   # ok
+./opaque-demo demo login    127.0.0.1:7878 alice 'wrong'                          # failed
+```
+
+The server keeps its setup in `demo-state/server.key` (mode 0600) and one
+1,345-byte record per user in `demo-state/records/`; it never sees the
+password. Both sides print a fingerprint of the session key they derived, so
+you can see they agree. An unknown user gets a fake record and fails the
+same way as a wrong password. A login sends about 816 kB and receives about
+999 kB, and takes about 0.1 s on one machine. This uses the default suite
+(garbled-circuit OPRF) with the `owasp_baseline` Argon2id profile. It is a
+demo: no TLS, no rate limiting, one connection at a time.
+
 ## What is here
 
 | Module | What | Checked against |

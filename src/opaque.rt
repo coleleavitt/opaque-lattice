@@ -42,6 +42,31 @@ impl Drop for ServerSetup {
 }
 
 impl ServerSetup {
+    /// The setup's secrets and public key, for storing on the server.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + mldsa::PK_LEN + mldsa::SK_LEN + mlkem::EK_LEN);
+        out.extend_from_slice(&self.oprf_seed);
+        out.extend_from_slice(&self.public_key);
+        out.extend_from_slice(&self.secret_key);
+        out.extend_from_slice(&self.fake_client_key);
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<ServerSetup> {
+        if b.len() != 64 + mldsa::PK_LEN + mldsa::SK_LEN + mlkem::EK_LEN {
+            return None;
+        }
+        let (seed, rest) = b.split_at(64);
+        let (pk, rest) = rest.split_at(mldsa::PK_LEN);
+        let (sk, fake) = rest.split_at(mldsa::SK_LEN);
+        Some(ServerSetup {
+            oprf_seed: seed.try_into().ok()?,
+            public_key: pk.try_into().ok()?,
+            secret_key: sk.try_into().ok()?,
+            fake_client_key: fake.try_into().ok()?,
+        })
+    }
+
     pub fn generate() -> ServerSetup {
         let (public_key, secret_key) = mldsa::keygen();
         let (fake_client_key, mut dk) = mlkem::keygen();

@@ -23,6 +23,7 @@ mod attacks;
 mod blake2b;
 mod cascade;
 mod ct;
+mod demo;
 mod dh_oprf;
 mod envelope;
 mod fp25519;
@@ -90,6 +91,10 @@ fn check(name: &str, ok: bool, failures: &mut u32) {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("demo") {
+        return demo::run(&args[2..]);
+    }
     if std::env::args().nth(1).as_deref() == Some("ct") {
         let filter = std::env::args().nth(2).unwrap_or_default();
         return if ct::run(&filter) == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE };

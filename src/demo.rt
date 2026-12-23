@@ -1,0 +1,214 @@
+//! A login over the network: a server process and a client process running
+//! registration and login with the default suite (garbled-circuit OPRF).
+//!
+//! ```text
+//! rattle-run --release . -- demo server 127.0.0.1:7878 ./demo-state
+//! rattle-run --release . -- demo register 127.0.0.1:7878 alice 'correct horse'
+//! rattle-run --release . -- demo login    127.0.0.1:7878 alice 'correct horse'
+//! ```
+//!
+//! The server keeps its long-term setup in `<dir>/server.key` (mode 0600)
+//! and one record per user in `<dir>/records/`. It never sees a password.
+//! Each operation is one TCP connection; every message is a big-endian u32
+//! length followed by the message's own encoding. Research code: there is no
+//! rate limiting, no TLS around it and no protection of the record files.
+
+use crate::ksf::KsfParams;
+use crate::opaque::{self, Identities, KE1, KE3, RegistrationRecord, RegistrationRequest, ServerSetup};
+use crate::{hex, keccak};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
+use std::process::ExitCode;
+
+/// `KsfParams::owasp_baseline()`, written out: a proved build cannot call
+/// functions in constants.
+const KSF: KsfParams = KsfParams { m_cost: 19 * 1024, t_cost: 2, p_cost: 1 };
+const REGISTER: u8 = 1;
+const LOGIN: u8 = 2;
+const MAX_FRAME: usize = 16 << 20;
+
+fn send(s: &mut TcpStream, msg: &[u8]) -> io::Result<()> {
+    s.write_all(&(msg.len() as u32).to_be_bytes())?;
+    s.write_all(msg)
+}
+
+fn recv(s: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    s.read_exact(&mut len)?;
+    let n = u32::from_be_bytes(len) as usize;
+    if n > MAX_FRAME {
+        return Err(io::Error::other("frame too large"));
+    }
+    let mut buf = vec![0u8; n];
+    s.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn fingerprint(key: &[u8]) -> String {
+    let mut h = [0u8; 8];
+    let mut s = keccak::Sponge::sha3_256();
+    s.absorb(b"opaque-lattice/demo/fingerprint");
+    s.absorb(key);
+    s.squeeze(&mut h);
+    hex::encode(&h)
+}
+
+// ---------------- server ----------------
+
+fn load_setup(dir: &str) -> io::Result<ServerSetup> {
+    let path = format!("{}/server.key", dir);
+    if let Ok(bytes) = std::fs::read(path.as_str()) {
+        return ServerSetup::from_bytes(&bytes).ok_or_else(|| io::Error::other("server.key is corrupt"));
+    }
+    std::fs::create_dir_all(format!("{}/records", dir).as_str())?;
+    let setup = ServerSetup::generate();
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path.as_str())?;
+    f.write_all(&setup.to_bytes())?;
+    println!("server: made a new setup in {}", path);
+    Ok(setup)
+}
+
+fn record_path(dir: &str, user: &[u8]) -> String {
+    format!("{}/records/{}", dir, hex::encode(user))
+}
+
+fn serve_one(setup: &ServerSetup, dir: &str, s: &mut TcpStream) -> io::Result<()> {
+    let first = recv(s)?;
+    if first.len() < 2 {
+        return Err(io::Error::other("short request"));
+    }
+    let op = first[0];
+    let ulen = first[1] as usize;
+    if first.len() < 2 + ulen {
+        return Err(io::Error::other("short request"));
+    }
+    let user = &first[2..2 + ulen];
+    let body = &first[2 + ulen..];
+    let name = String::from_utf8_lossy(user).to_string();
+    match op {
+        REGISTER => {
+            let req = RegistrationRequest::from_bytes(body).ok_or_else(|| io::Error::other("bad request"))?;
+            let resp = opaque::registration_respond(setup, &req, user).ok_or_else(|| io::Error::other("bad request"))?;
+            send(s, &resp.to_bytes())?;
+            let rec = RegistrationRecord::from_bytes(&recv(s)?).ok_or_else(|| io::Error::other("bad record"))?;
+            std::fs::write(record_path(dir, user).as_str(), rec.to_bytes())?;
+            send(s, &[1])?;
+            println!("server: registered {:?} (stored {} bytes, no password)", name, rec.to_bytes().len());
+        }
+        LOGIN => {
+            let ke1 = KE1::from_bytes(body).ok_or_else(|| io::Error::other("bad KE1"))?;
+            let rec = match std::fs::read(record_path(dir, user).as_str()) {
+                Ok(b) => RegistrationRecord::from_bytes(&b).ok_or_else(|| io::Error::other("corrupt record"))?,
+                Err(_) => opaque::fake_record(setup, user),
+            };
+            let (state, ke2) = opaque::login_respond(setup, &rec, user, &ke1, Identities::default()).ok_or_else(|| io::Error::other("bad KE1"))?;
+            send(s, &ke2.to_bytes())?;
+            let ke3 = recv(s)?;
+            let ok = KE3::from_bytes(&ke3).and_then(|k| opaque::login_finish_server(state, &k));
+            match ok {
+                Some(key) => {
+                    send(s, &[1])?;
+                    println!("server: {:?} logged in, session key fingerprint {}", name, fingerprint(&key));
+                }
+                None => {
+                    send(s, &[0])?;
+                    println!("server: login for {:?} failed", name);
+                }
+            }
+        }
+        _ => return Err(io::Error::other("unknown operation")),
+    }
+    Ok(())
+}
+
+fn server(addr: &str, dir: &str) -> io::Result<()> {
+    let setup = load_setup(dir)?;
+    let listener = TcpListener::bind(addr)?;
+    println!("server: listening on {}", addr);
+    loop {
+        let (mut s, peer) = listener.accept()?;
+        if let Err(e) = serve_one(&setup, dir, &mut s) {
+            println!("server: {} : {}", peer, e);
+        }
+    }
+}
+
+// ---------------- client ----------------
+
+fn hello(op: u8, user: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut out = vec![op, user.len() as u8];
+    out.extend_from_slice(user);
+    out.extend_from_slice(msg);
+    out
+}
+
+fn register(addr: &str, user: &[u8], password: &[u8]) -> io::Result<bool> {
+    let mut s = TcpStream::connect(addr)?;
+    let (st, req) = opaque::registration_start(password, user, KSF);
+    let req = req.to_bytes();
+    send(&mut s, &hello(REGISTER, user, &req))?;
+    let resp = opaque::RegistrationResponse::from_bytes(&recv(&mut s)?).ok_or_else(|| io::Error::other("bad response"))?;
+    let (rec, _export) = opaque::registration_finish(st, &resp, Identities::default()).ok_or_else(|| io::Error::other("bad response"))?;
+    send(&mut s, &rec.to_bytes())?;
+    println!("client: sent {} + {} bytes, received {}", req.len(), rec.to_bytes().len(), resp.to_bytes().len());
+    Ok(recv(&mut s)? == [1])
+}
+
+fn login(addr: &str, user: &[u8], password: &[u8]) -> io::Result<bool> {
+    let start = std::time::Instant::now();
+    let mut s = TcpStream::connect(addr)?;
+    let (st, ke1) = opaque::login_start(password, user, KSF);
+    let ke1 = ke1.to_bytes();
+    send(&mut s, &hello(LOGIN, user, &ke1))?;
+    let ke2_bytes = recv(&mut s)?;
+    let ke2 = opaque::KE2::from_bytes(&ke2_bytes).ok_or_else(|| io::Error::other("bad KE2"))?;
+    match opaque::login_finish(st, &ke2, Identities::default()) {
+        Some((ke3, result)) => {
+            send(&mut s, &ke3.to_bytes())?;
+            let ok = recv(&mut s)? == [1];
+            println!(
+                "client: KE1 {} bytes, KE2 {} bytes, {} ms; server authenticated; session key fingerprint {}",
+                ke1.len(),
+                ke2_bytes.len(),
+                start.elapsed().as_millis(),
+                fingerprint(&result.session_key)
+            );
+            Ok(ok)
+        }
+        None => {
+            // Tell the server, with a message it will refuse, and stop.
+            send(&mut s, &[])?;
+            let _ = recv(&mut s);
+            Ok(false)
+        }
+    }
+}
+
+pub fn run(args: &[String]) -> ExitCode {
+    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let result = if a.len() == 3 && a[0] == "server" {
+        server(a[1], a[2]).map(|_| true)
+    } else if a.len() == 4 && a[0] == "register" {
+        register(a[1], a[2].as_bytes(), a[3].as_bytes())
+    } else if a.len() == 4 && a[0] == "login" {
+        login(a[1], a[2].as_bytes(), a[3].as_bytes())
+    } else {
+        println!("usage: demo server ADDR DIR | demo register ADDR USER PASSWORD | demo login ADDR USER PASSWORD");
+        return ExitCode::FAILURE;
+    };
+    match result {
+        Ok(true) => {
+            println!("ok");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            println!("failed");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            println!("error: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
