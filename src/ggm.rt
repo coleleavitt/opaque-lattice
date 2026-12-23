@@ -1,0 +1,353 @@
+//! Random OT extension and the punctured PRF that the small-set VOLEs of
+//! the Legendre OPRF are built on.
+//!
+//! **OT extension.** IKNP (Ishai, Kilian, Nissim, Petrank, CRYPTO 2003) with
+//! the consistency check of KOS (Keller, Orsini, Scholl, CRYPTO 2015,
+//! eprint 2015/546), so that a malicious receiver is caught when it sends
+//! inconsistent columns. The reference implementation uses plain IKNP, which
+//! is only semi-honest; here a cheating client could learn the server's base
+//! choices, then whole GGM trees, then the server's VOLE inputs and from them
+//! the key. The check's challenge is a hash of the transcript (Fiat-Shamir,
+//! as libOTe's `KosOtExt` with `mFiatShamir`), so the extension takes no
+//! extra message. KOS's soundness lemma is not fully proven (Roy,
+//! SoftSpokenOT, eprint 2022/192); only impractical attacks are known.
+//!
+//! The 128 base OTs are `ot`'s ML-KEM OTs with the extension's sender (the
+//! server) as receiver, so the server speaks first. The extension yields
+//! random OTs: the sender gets two 16-byte messages, the receiver one of
+//! them for a random choice bit.
+//!
+//! **Punctured PRF.** A GGM tree of depth `DEPTH` per instance. The receiver
+//! learns every leaf but one, the point given by its OT choices, through
+//! one random OT per level (the (N-1)-of-N OT of SoftSpokenOT and FAEST).
+//! A cheating sender can make the receiver's leaves inconsistent; the
+//! VOLE checks built on top catch that, up to a guess of the point.
+
+use crate::{keccak, ot, rng, zeroize};
+
+pub const BASE_OTS: usize = 128;
+/// Extra extended OTs consumed by the KOS check: kappa + s.
+const KOS_EXTRA: usize = 128 + 64;
+pub const DEPTH: usize = 8;
+pub const LEAVES: usize = 1 << DEPTH;
+
+pub type Block = [u8; 16];
+
+fn base_setup(sid: &[u8; 32]) -> ot::Setup {
+    let mut rho = [0u8; 32];
+    let mut s = keccak::Sponge::shake256();
+    s.absorb(b"opaque-lattice/kos/rho/v1");
+    s.absorb(sid);
+    s.squeeze(&mut rho);
+    ot::Setup { sid: *sid, rho }
+}
+
+fn prg_column(seed: &[u8], j: usize, len: usize) -> Vec<u8> {
+    let mut s = keccak::Sponge::shake128();
+    s.absorb(b"opaque-lattice/kos/prg/v1");
+    s.absorb(&(j as u32).to_le_bytes());
+    s.absorb(seed);
+    let mut out = vec![0u8; len];
+    s.squeeze(&mut out);
+    out
+}
+
+fn out_hash(sid: &[u8; 32], i: usize, row: u128) -> Block {
+    let mut s = keccak::Sponge::shake128();
+    s.absorb(b"opaque-lattice/kos/out/v1");
+    s.absorb(sid);
+    s.absorb(&(i as u32).to_le_bytes());
+    s.absorb(&row.to_le_bytes());
+    let mut out = [0u8; 16];
+    s.squeeze(&mut out);
+    out
+}
+
+/// Multiplication in GF(2^128) modulo x^128 + x^7 + x^2 + x + 1, bit i of a
+/// u128 the coefficient of x^i. No branch on the operands.
+pub fn gf_mul(a: u128, b: u128) -> u128 {
+    let mut r = 0u128;
+    let mut a = a;
+    for i in 0..128 {
+        r ^= a & ((b >> i) & 1).wrapping_neg();
+        let carry = a >> 127;
+        a = (a << 1) ^ (carry.wrapping_neg() & 0x87);
+    }
+    r
+}
+
+fn chis(sid: &[u8; 32], u: &[Vec<u8>], rows: usize) -> Vec<u128> {
+    let mut s = keccak::Sponge::shake128();
+    s.absorb(b"opaque-lattice/kos/chi/v1");
+    s.absorb(sid);
+    for col in u {
+        s.absorb(col);
+    }
+    let mut out = Vec::with_capacity(rows);
+    let mut b = [0u8; 16];
+    for _ in 0..rows {
+        s.squeeze(&mut b);
+        out.push(u128::from_le_bytes(b));
+    }
+    out
+}
+
+/// Row i of a 128-column bit matrix: bit j is bit i of column j.
+fn rows_of(cols: &[Vec<u8>], rows: usize) -> Vec<u128> {
+    let mut out = vec![0u128; rows];
+    for j in 0..BASE_OTS {
+        for i in 0..rows {
+            out[i] |= (((cols[j][i / 8] >> (i % 8)) & 1) as u128) << j;
+        }
+    }
+    out
+}
+
+/// The receiver's columns and check values: the second half of the client's
+/// first extension message.
+pub struct ExtMessage {
+    pub u: Vec<Vec<u8>>,
+    pub x: u128,
+    pub t: u128,
+}
+
+impl ExtMessage {
+    pub fn wire_len(&self) -> usize {
+        BASE_OTS * self.u[0].len() + 32
+    }
+}
+
+pub struct ExtSenderState {
+    sid: [u8; 32],
+    s: u128,
+    base: ot::ReceiverState,
+}
+
+#[derive(Clone)]
+pub struct ExtReceiverOutput {
+    /// The random choice bits.
+    pub choices: Vec<bool>,
+    /// The message for each choice.
+    pub msgs: Vec<Block>,
+}
+
+impl Drop for ExtReceiverOutput {
+    fn drop(&mut self) {
+        zeroize::wipe(&mut self.choices);
+        for m in self.msgs.iter_mut() {
+            zeroize::wipe(m);
+        }
+    }
+}
+
+/// The extension sender's first move: the base-OT request, its choices the
+/// sender's secret `s`.
+pub fn sender_start(sid: &[u8; 32]) -> (ExtSenderState, ot::Request) {
+    let s = u128::from_le_bytes(rng::bytes());
+    let choices: Vec<bool> = (0..BASE_OTS).map(|j| (s >> j) & 1 == 1).collect();
+    let (base, req) = ot::receiver_request(&base_setup(sid), &choices);
+    (ExtSenderState { sid: *sid, s, base }, req)
+}
+
+/// The receiver's move: answer the base OTs with fresh seed pairs, and send
+/// the extension columns for `m` random OTs. `None` if the request is
+/// malformed.
+pub fn receiver_respond(sid: &[u8; 32], req: &ot::Request, m: usize) -> Option<(ExtReceiverOutput, ot::Response, ExtMessage)> {
+    let rows = m + KOS_EXTRA;
+    let col_len = rows / 8;
+    let mut seeds = Vec::with_capacity(BASE_OTS);
+    for _ in 0..BASE_OTS {
+        seeds.push([rng::bytes::<32>().to_vec(), rng::bytes::<32>().to_vec()]);
+    }
+    let resp = ot::sender_respond(&base_setup(sid), req, &seeds)?;
+    let mut r_bytes = vec![0u8; col_len];
+    rng::fill(&mut r_bytes);
+    let mut t_cols = Vec::with_capacity(BASE_OTS);
+    let mut u = Vec::with_capacity(BASE_OTS);
+    for j in 0..BASE_OTS {
+        let t = prg_column(&seeds[j][0], j, col_len);
+        let g1 = prg_column(&seeds[j][1], j, col_len);
+        let mut uj = vec![0u8; col_len];
+        for b in 0..col_len {
+            uj[b] = t[b] ^ g1[b] ^ r_bytes[b];
+        }
+        t_cols.push(t);
+        u.push(uj);
+    }
+    for sd in seeds.iter_mut() {
+        zeroize::wipe(&mut sd[0]);
+        zeroize::wipe(&mut sd[1]);
+    }
+    let t_rows = rows_of(&t_cols, rows);
+    let chi = chis(sid, &u, rows);
+    let mut x = 0u128;
+    let mut t = 0u128;
+    let mut choices = Vec::with_capacity(m);
+    let mut msgs = Vec::with_capacity(m);
+    for i in 0..rows {
+        let ri = (r_bytes[i / 8] >> (i % 8)) & 1;
+        x ^= chi[i] & (ri as u128).wrapping_neg();
+        t ^= gf_mul(t_rows[i], chi[i]);
+        if i < m {
+            choices.push(ri == 1);
+            msgs.push(out_hash(sid, i, t_rows[i]));
+        }
+    }
+    zeroize::wipe(&mut r_bytes);
+    for c in t_cols.iter_mut() {
+        zeroize::wipe(c);
+    }
+    Some((ExtReceiverOutput { choices, msgs }, resp, ExtMessage { u, x, t }))
+}
+
+/// The sender's finish: its two messages per OT, or `None` if the base OTs
+/// fail or the receiver fails the consistency check.
+pub fn sender_finish(state: ExtSenderState, resp: &ot::Response, ext: &ExtMessage, m: usize) -> Option<Vec<[Block; 2]>> {
+    let rows = m + KOS_EXTRA;
+    let col_len = rows / 8;
+    if ext.u.len() != BASE_OTS || ext.u.iter().any(|c| c.len() != col_len) {
+        return None;
+    }
+    let sid = state.sid;
+    let s = state.s;
+    let ExtSenderState { base, .. } = state;
+    let got = ot::receiver_finish(base, resp)?;
+    let mut q_cols = Vec::with_capacity(BASE_OTS);
+    for j in 0..BASE_OTS {
+        let mut q = prg_column(&got[j], j, col_len);
+        let sj = (((s >> j) & 1) as u8).wrapping_neg();
+        for b in 0..col_len {
+            q[b] ^= sj & ext.u[j][b];
+        }
+        q_cols.push(q);
+    }
+    let q_rows = rows_of(&q_cols, rows);
+    let chi = chis(&sid, &ext.u, rows);
+    let mut acc = 0u128;
+    for i in 0..rows {
+        acc ^= gf_mul(q_rows[i], chi[i]);
+    }
+    if acc != ext.t ^ gf_mul(ext.x, s) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        out.push([out_hash(&sid, i, q_rows[i]), out_hash(&sid, i, q_rows[i] ^ s)]);
+    }
+    Some(out)
+}
+
+// ---------------- the punctured PRF ----------------
+
+fn expand(tree: usize, seed: &Block) -> [Block; 2] {
+    let mut s = keccak::Sponge::shake128();
+    s.absorb(b"opaque-lattice/ggm/v1");
+    s.absorb(&(tree as u32).to_le_bytes());
+    s.absorb(seed);
+    let mut b = [0u8; 32];
+    s.squeeze(&mut b);
+    [b[..16].try_into().unwrap(), b[16..].try_into().unwrap()]
+}
+
+fn xor(a: &mut Block, b: &Block) {
+    for i in 0..16 {
+        a[i] ^= b[i];
+    }
+}
+
+fn select_block(c: u8, a: &Block, b: &Block) -> Block {
+    // b if c == 1, a if c == 0
+    let m = c.wrapping_neg();
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = a[i] ^ (m & (a[i] ^ b[i]));
+    }
+    out
+}
+
+/// 1 if a == b, else 0, without a branch.
+fn eq_usize(a: usize, b: usize) -> u8 {
+    let d = (a ^ b) as u64;
+    (((d | d.wrapping_neg()) >> 63) ^ 1) as u8
+}
+
+/// The sender's side for `trees` instances, using `DEPTH` random OTs per
+/// tree from `ots`. Returns every leaf (tree-major) and the message: per tree
+/// and level the XORs of the left and of the right nodes, each masked with
+/// one of the OT's messages.
+pub fn send(trees: usize, ots: &[[Block; 2]]) -> (Vec<Block>, Vec<[Block; 2]>) {
+    let mut leaves = Vec::with_capacity(trees * LEAVES);
+    let mut msg = Vec::with_capacity(trees * DEPTH);
+    for tr in 0..trees {
+        let mut level: Vec<Block> = vec![rng::bytes()];
+        for d in 0..DEPTH {
+            let mut next = Vec::with_capacity(level.len() * 2);
+            let mut sums = [[0u8; 16]; 2];
+            for node in &level {
+                let ch = expand(tr, node);
+                xor(&mut sums[0], &ch[0]);
+                xor(&mut sums[1], &ch[1]);
+                next.push(ch[0]);
+                next.push(ch[1]);
+            }
+            let o = &ots[tr * DEPTH + d];
+            xor(&mut sums[0], &o[0]);
+            xor(&mut sums[1], &o[1]);
+            msg.push(sums);
+            for n in level.iter_mut() {
+                zeroize::wipe(n);
+            }
+            level = next;
+        }
+        leaves.extend_from_slice(&level);
+        for n in level.iter_mut() {
+            zeroize::wipe(n);
+        }
+    }
+    (leaves, msg)
+}
+
+/// The receiver's side: every leaf but the punctured one (which is left
+/// zero), and the punctured points. Bit d of the path (from the root) is the
+/// complement of the receiver's choice in level d's OT. Memory accesses do
+/// not depend on the points.
+pub fn receive(trees: usize, choices: &[bool], ots: &[Block], msg: &[[Block; 2]]) -> (Vec<Block>, Vec<usize>) {
+    let mut leaves = Vec::with_capacity(trees * LEAVES);
+    let mut points = Vec::with_capacity(trees);
+    for tr in 0..trees {
+        // level 0: the root is unknown; path index 0.
+        let mut level: Vec<Block> = vec![[0u8; 16]];
+        let mut path = 0usize;
+        for d in 0..DEPTH {
+            let c = choices[tr * DEPTH + d] as u8;
+            let alpha = (1 ^ c) as usize;
+            let mut next = vec![[0u8; 16]; level.len() * 2];
+            let mut sums = [[0u8; 16]; 2];
+            for (j, node) in level.iter().enumerate() {
+                let known = 1 ^ eq_usize(j, path);
+                let ch = expand(tr, node);
+                let m0 = select_block(known, &[0u8; 16], &ch[0]);
+                let m1 = select_block(known, &[0u8; 16], &ch[1]);
+                xor(&mut sums[0], &m0);
+                xor(&mut sums[1], &m1);
+                next[2 * j] = m0;
+                next[2 * j + 1] = m1;
+            }
+            // The sibling of the path node is on side c: its value is the
+            // decrypted sum for side c minus the known nodes on that side.
+            let mut sib = select_block(c, &msg[tr * DEPTH + d][0], &msg[tr * DEPTH + d][1]);
+            xor(&mut sib, &ots[tr * DEPTH + d]);
+            let side_sum = select_block(c, &sums[0], &sums[1]);
+            xor(&mut sib, &side_sum);
+            let sib_index = 2 * path + (c as usize);
+            for (j, n) in next.iter_mut().enumerate() {
+                *n = select_block(eq_usize(j, sib_index), n, &sib);
+            }
+            path = 2 * path + alpha;
+            level = next;
+        }
+        leaves.extend_from_slice(&level);
+        points.push(path);
+    }
+    (leaves, points)
+}

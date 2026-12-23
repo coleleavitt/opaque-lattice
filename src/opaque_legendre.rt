@@ -1,0 +1,272 @@
+//! Registration and login with the 2Hash Legendre OPRF instead of the
+//! garbled circuit. Same envelope, same AKE (`opaque::respond_auth` and
+//! `opaque::finish_auth`); only the OPRF differs.
+//!
+//! What it buys: the Legendre OPRF is UC-secure against a malicious server
+//! as well as a malicious client (Bonte, Dinur, Faller, Huguenin-Dumittan,
+//! EUROCRYPT 2025), so the predicate-garbling attack on the garbled-circuit
+//! OPRF has no counterpart, and no pre-OPRF stretching is needed. What it
+//! costs: nine OPRF messages instead of two, starting with the server, and a
+//! younger assumption (the Legendre PRF with a public prime).
+//!
+//! Flow, server first. Messages 1 to 5 do not depend on the password.
+//!
+//! ```text
+//!   S -> C  Msg1            C -> S  Msg2
+//!   S -> C  Msg3            C -> S  Msg4
+//!   S -> C  Msg5            C -> S  KE1  = Msg6 + nonce + ephemeral key
+//!   S -> C  Msg7            C -> S  Msg8
+//!   S -> C  KE2  = Msg9 + the AKE response
+//!   C -> S  KE3
+//! ```
+//!
+//! Registration runs the same nine messages, with Msg9 carrying the
+//! server's public key instead of an AKE response.
+
+use crate::ksf::KsfParams;
+use crate::legendre_oprf::{self as lo, Msg1, Msg2, Msg3, Msg4, Msg5, Msg6, Msg7, Msg8, Msg9};
+use crate::opaque::{self, AuthClient, AuthResponse, ClientLoginResult, Identities, RegistrationRecord, ServerLoginState, ServerSetup, KE3};
+use crate::wire::{Reader, Writer, tag};
+use crate::zeroize::{Secret, SecretVec};
+use crate::{keccak, mldsa, mlkem};
+
+/// Running SHA3-256 digests of the OPRF messages each way: 1 to 6, then 7 to 9.
+struct Digests {
+    request: keccak::Sponge,
+    response: keccak::Sponge,
+}
+
+impl Digests {
+    fn new() -> Digests {
+        let mut request = keccak::Sponge::sha3_256();
+        request.absorb(b"opaque-lattice/legendre/request/v1");
+        let mut response = keccak::Sponge::sha3_256();
+        response.absorb(b"opaque-lattice/legendre/response/v1");
+        Digests { request, response }
+    }
+
+    fn add(sponge: &mut keccak::Sponge, bytes: &[u8]) {
+        sponge.absorb(&(bytes.len() as u64).to_be_bytes());
+        sponge.absorb(bytes);
+    }
+
+    fn finish(&self) -> ([u8; 32], [u8; 32]) {
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        self.request.clone().squeeze(&mut a);
+        self.response.clone().squeeze(&mut b);
+        (a, b)
+    }
+}
+
+// ---------------- messages ----------------
+
+pub struct KE1 {
+    pub msg6: Msg6,
+    pub client_nonce: [u8; 32],
+    pub client_ephemeral: [u8; mlkem::EK_LEN],
+}
+
+pub struct KE2 {
+    pub msg9: Msg9,
+    pub auth: AuthResponse,
+}
+
+pub struct RegistrationMsg9 {
+    pub msg9: Msg9,
+    pub server_public_key: [u8; mldsa::PK_LEN],
+}
+
+impl KE1 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::LEG_KE1).var(&self.msg6.to_bytes()).bytes(&self.client_nonce).bytes(&self.client_ephemeral).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<KE1> {
+        let mut r = Reader::new(b, tag::LEG_KE1)?;
+        let ke1 = KE1 { msg6: Msg6::from_bytes(r.var()?)?, client_nonce: r.array()?, client_ephemeral: r.array()? };
+        r.end()?;
+        Some(ke1)
+    }
+}
+
+impl KE2 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::LEG_KE2);
+        w.var(&self.msg9.to_bytes());
+        self.auth.write(&mut w);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<KE2> {
+        let mut r = Reader::new(b, tag::LEG_KE2)?;
+        let msg9 = Msg9::from_bytes(r.var()?)?;
+        let auth = AuthResponse::read(&mut r)?;
+        r.end()?;
+        Some(KE2 { msg9, auth })
+    }
+}
+
+impl RegistrationMsg9 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::LEG_REGISTRATION).var(&self.msg9.to_bytes()).bytes(&self.server_public_key).finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<RegistrationMsg9> {
+        let mut r = Reader::new(b, tag::LEG_REGISTRATION)?;
+        let m = RegistrationMsg9 { msg9: Msg9::from_bytes(r.var()?)?, server_public_key: r.array()? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+// ---------------- client ----------------
+
+pub struct Client {
+    password: SecretVec,
+    ksf: KsfParams,
+    oprf: Option<lo::ClientState>,
+    digests: Digests,
+}
+
+impl Client {
+    /// `ksf` is the post-OPRF Argon2id cost, the same at registration and login.
+    pub fn new(password: &[u8], ksf: KsfParams) -> Client {
+        Client { password: SecretVec(password.to_vec()), ksf, oprf: None, digests: Digests::new() }
+    }
+
+    pub fn msg2(&mut self, m1: &Msg1) -> Option<Msg2> {
+        Digests::add(&mut self.digests.request, &m1.to_bytes());
+        let (st, m2) = lo::client_respond(m1)?;
+        Digests::add(&mut self.digests.request, &m2.to_bytes());
+        self.oprf = Some(st);
+        Some(m2)
+    }
+
+    pub fn msg4(&mut self, m3: &Msg3) -> Option<Msg4> {
+        Digests::add(&mut self.digests.request, &m3.to_bytes());
+        let m4 = lo::client_challenge(self.oprf.as_mut()?, m3)?;
+        Digests::add(&mut self.digests.request, &m4.to_bytes());
+        Some(m4)
+    }
+
+    pub fn msg6(&mut self, m5: &Msg5) -> Option<Msg6> {
+        Digests::add(&mut self.digests.request, &m5.to_bytes());
+        let m6 = lo::client_input(self.oprf.as_mut()?, m5, &self.password)?;
+        Digests::add(&mut self.digests.request, &m6.to_bytes());
+        Some(m6)
+    }
+
+    pub fn msg8(&mut self, m7: &Msg7) -> Option<Msg8> {
+        Digests::add(&mut self.digests.response, &m7.to_bytes());
+        let m8 = lo::client_receive(self.oprf.as_mut()?, m7);
+        Digests::add(&mut self.digests.response, &m8.to_bytes());
+        Some(m8)
+    }
+
+    fn output(&mut self, m9: &Msg9) -> Option<[u8; 64]> {
+        Digests::add(&mut self.digests.response, &m9.to_bytes());
+        lo::client_finish(self.oprf.take()?, m9)
+    }
+
+    pub fn registration_finish(mut self, m: &RegistrationMsg9, ids: Identities) -> Option<(RegistrationRecord, [u8; 64])> {
+        let out = Secret(self.output(&m.msg9)?);
+        Some(opaque::make_record(&out, self.ksf, &m.server_public_key, ids))
+    }
+}
+
+/// A client in a login: the OPRF client plus its AKE key pair.
+pub struct LoginClient {
+    client: Client,
+    auth: AuthClient,
+}
+
+impl LoginClient {
+    pub fn new(password: &[u8], ksf: KsfParams) -> LoginClient {
+        LoginClient { client: Client::new(password, ksf), auth: AuthClient::new() }
+    }
+
+    pub fn msg2(&mut self, m1: &Msg1) -> Option<Msg2> { self.client.msg2(m1) }
+    pub fn msg4(&mut self, m3: &Msg3) -> Option<Msg4> { self.client.msg4(m3) }
+    pub fn msg8(&mut self, m7: &Msg7) -> Option<Msg8> { self.client.msg8(m7) }
+
+    pub fn ke1(&mut self, m5: &Msg5) -> Option<KE1> {
+        let msg6 = self.client.msg6(m5)?;
+        Some(KE1 { msg6, client_nonce: self.auth.client_nonce, client_ephemeral: self.auth.ephemeral_ek })
+    }
+
+    /// `None` on a wrong password or any tampering.
+    pub fn finish(mut self, ke2: &KE2, ids: Identities) -> Option<(KE3, ClientLoginResult)> {
+        let out = Secret(self.client.output(&ke2.msg9)?);
+        let rwd = Secret(crate::ksf::harden(&out[..], self.client.ksf));
+        let (request, response) = self.client.digests.finish();
+        opaque::finish_auth(&self.auth, &rwd, &request, &response, &ke2.auth, ids)
+    }
+}
+
+// ---------------- server ----------------
+
+pub struct Server {
+    oprf: lo::ServerState,
+    ot: Option<lo::ServerOt>,
+    digests: Digests,
+    ke1: Option<([u8; 32], [u8; mlkem::EK_LEN])>,
+}
+
+impl Server {
+    /// Starts the OPRF under the credential's key. Use this for unknown
+    /// users too, with `opaque::fake_record` at the end.
+    pub fn start(setup: &ServerSetup, credential_id: &[u8]) -> (Server, Msg1) {
+        let key = lo::derive_key(&setup.oprf_seed, credential_id);
+        let (oprf, ot, m1) = lo::server_start(&key);
+        let mut digests = Digests::new();
+        Digests::add(&mut digests.request, &m1.to_bytes());
+        (Server { oprf, ot: Some(ot), digests, ke1: None }, m1)
+    }
+
+    pub fn msg3(&mut self, m2: &Msg2) -> Option<Msg3> {
+        Digests::add(&mut self.digests.request, &m2.to_bytes());
+        let m3 = lo::server_commit(&mut self.oprf, self.ot.take()?, m2)?;
+        Digests::add(&mut self.digests.request, &m3.to_bytes());
+        Some(m3)
+    }
+
+    pub fn msg5(&mut self, m4: &Msg4) -> Option<Msg5> {
+        Digests::add(&mut self.digests.request, &m4.to_bytes());
+        let m5 = lo::server_checks(&mut self.oprf, m4)?;
+        Digests::add(&mut self.digests.request, &m5.to_bytes());
+        Some(m5)
+    }
+
+    /// For registration.
+    pub fn msg7(&mut self, m6: &Msg6) -> Msg7 {
+        Digests::add(&mut self.digests.request, &m6.to_bytes());
+        let m7 = lo::server_respond(&mut self.oprf, m6);
+        Digests::add(&mut self.digests.response, &m7.to_bytes());
+        m7
+    }
+
+    /// For login.
+    pub fn msg7_login(&mut self, ke1: &KE1) -> Msg7 {
+        self.ke1 = Some((ke1.client_nonce, ke1.client_ephemeral));
+        self.msg7(&ke1.msg6)
+    }
+
+    fn msg9(&mut self, m8: &Msg8) -> Option<Msg9> {
+        Digests::add(&mut self.digests.response, &m8.to_bytes());
+        let m9 = lo::server_prove(&self.oprf, m8)?;
+        Digests::add(&mut self.digests.response, &m9.to_bytes());
+        Some(m9)
+    }
+
+    pub fn registration_msg9(mut self, setup: &ServerSetup, m8: &Msg8) -> Option<RegistrationMsg9> {
+        Some(RegistrationMsg9 { msg9: self.msg9(m8)?, server_public_key: setup.public_key })
+    }
+
+    pub fn ke2(mut self, setup: &ServerSetup, record: &RegistrationRecord, m8: &Msg8, ids: Identities) -> Option<(ServerLoginState, KE2)> {
+        let msg9 = self.msg9(m8)?;
+        let (nonce, ephemeral) = self.ke1?;
+        let (request, response) = self.digests.finish();
+        let (state, auth) = opaque::respond_auth(setup, record, ids, &request, &response, &nonce, &ephemeral)?;
+        Some((state, KE2 { msg9, auth }))
+    }
+}

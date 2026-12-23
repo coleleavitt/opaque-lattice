@@ -1,0 +1,265 @@
+//! The server's zero-knowledge proof (QuickSilver, Yang, Sarkar, Weng and
+//! Wang, CCS 2021, eprint 2021/076) for the Legendre OPRF, specialized to
+//! its constraints as in the reference implementation (Fig. 6 of eprint
+//! 2024/450):
+//!
+//! - `c_u = r_u + sum_i gamma_i (K + l'_i) v_i` and `c_v = r_v + sum_i gamma_i v_i`,
+//!   with `v_0 = a_0^2`, `v_i = a_i^2 a_{i-1}^2`;
+//! - `(K + l_i) s_i^2 = E(e_i)` for every symbol of `fpub(K)`;
+//! - `a_last * a_last^-1 = 1`, so `a` has no zero that would hide a symbol.
+//!
+//! **Commitment.** `K` small-set VOLEs with `h_i` in {0..255} combine into
+//! one VOLE with `Delta = sum_i 256^i h_i`, below 2^64: the client holds
+//! `q_j = m_j + Delta w_j` for each witness entry `w_j`, the server `m_j`.
+//! One random linear combination checks that all `K` instances were
+//! derandomized to the same witness.
+//!
+//! **Proof.** The client sends a seed for a random linear combination of
+//! the constraints, homogenized to degree 5 in `Delta`. The server sends the
+//! coefficients of degrees 0 to 4 of that combination as a polynomial in
+//! `Delta`, masked by four committed random values; the degree-5
+//! coefficient is the public part, so the client can check
+//! `sum_d coef_d Delta^d` against its own evaluation. A false statement
+//! passes with probability about 5 / 2^64.
+
+use crate::fp25519::{self, Fe};
+use crate::legendre_oprf::{LCOM, LEVAL};
+use crate::vole_plus;
+
+pub const K: usize = (64 + 7) / 8;
+pub const POS_K: usize = 0;
+pub const POS_A: usize = 1;
+pub const POS_S: usize = POS_A + LEVAL;
+pub const POS_RU: usize = POS_S + LCOM;
+pub const POS_RV: usize = POS_RU + 1;
+pub const POS_AINV: usize = POS_RV + 1;
+pub const POS_MASK: usize = POS_AINV + 1;
+pub const POS_CHECK: usize = POS_MASK + 4;
+/// Witness length: K, a, s, r_u, r_v, a_last^-1, four masks, one check entry.
+pub const LEN: usize = POS_CHECK + 1;
+
+fn pow256(i: usize) -> Fe {
+    let mut b = [0u8; 32];
+    b[i] = 1;
+    Fe::from_bytes(&b)
+}
+
+/// Degree-1 polynomials `m + w X` of the server's commitments, multiplied
+/// out as coefficient vectors.
+fn pmul(a: &[Fe], b: &[Fe]) -> Vec<Fe> {
+    let mut out = vec![Fe::zero(); a.len() + b.len() - 1];
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            out[i + j] = out[i + j].add(&a[i].mul(&b[j]));
+        }
+    }
+    out
+}
+
+/// `acc += c * X^shift * p`.
+fn padd(acc: &mut [Fe], p: &[Fe], c: &Fe, shift: usize) {
+    for i in 0..p.len() {
+        acc[i + shift] = acc[i + shift].add(&c.mul(&p[i]));
+    }
+}
+
+#[derive(Clone)]
+pub struct Prover {
+    /// `(m_j, w_j)` per witness entry.
+    state: Vec<[Fe; 2]>,
+}
+
+impl Drop for Prover {
+    fn drop(&mut self) {
+        for s in self.state.iter_mut() {
+            crate::zeroize::wipe(&mut s[0].0);
+            crate::zeroize::wipe(&mut s[1].0);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Verifier {
+    /// `q_j = m_j + Delta w_j`.
+    state: Vec<Fe>,
+    delta: Fe,
+}
+
+/// The server's witness, from its key and its VOLE+ inputs.
+pub fn witness(k: &Fe, a: &[Fe], s: &[Fe], ru: &Fe, rv: &Fe) -> Vec<Fe> {
+    let mut w = Vec::with_capacity(LEN);
+    w.push(*k);
+    w.extend_from_slice(a);
+    w.extend_from_slice(s);
+    w.push(*ru);
+    w.push(*rv);
+    w.push(a[LEVAL - 1].invert());
+    for _ in 0..5 {
+        w.push(Fe::random());
+    }
+    w
+}
+
+/// Server: commit to `w` with its `K` small-set VOLEs `(u_i, v_i)` (each of
+/// `LEN` entries). Returns the prover and the derandomization `w - v_i`.
+pub fn commit(w: Vec<Fe>, ui: &[Vec<Fe>], vi: &[Vec<Fe>]) -> (Prover, Vec<Vec<Fe>>) {
+    let mut state = Vec::with_capacity(LEN);
+    let mut d = vec![Vec::with_capacity(LEN); K];
+    for j in 0..LEN {
+        let mut m = Fe::zero();
+        for i in 0..K {
+            m = m.add(&pow256(i).mul(&ui[i][j]));
+            d[i].push(w[j].sub(&vi[i][j]));
+        }
+        state.push([m, w[j]]);
+    }
+    let mut w = w;
+    for x in w.iter_mut() {
+        crate::zeroize::wipe(&mut x.0);
+    }
+    (Prover { state }, d)
+}
+
+/// Client: apply the derandomization and combine the `K` instances.
+pub fn receive_commitment(oi: &mut [Vec<Fe>], hi: &[Fe], d: &[Vec<Fe>]) -> Verifier {
+    let mut delta = Fe::zero();
+    for i in 0..K {
+        delta = delta.add(&pow256(i).mul(&hi[i]));
+        for j in 0..LEN {
+            oi[i][j] = oi[i][j].add(&hi[i].mul(&d[i][j]));
+        }
+    }
+    let state = (0..LEN)
+        .map(|j| {
+            let mut q = Fe::zero();
+            for i in 0..K {
+                q = q.add(&pow256(i).mul(&oi[i][j]));
+            }
+            q
+        })
+        .collect();
+    Verifier { state, delta }
+}
+
+fn check_gamma(seed: &[u8; 32]) -> Vec<Fe> {
+    vole_plus::expand(seed, b"opaque-lattice/quicksilver/check/v1", LEN - 1)
+}
+
+/// Server: the consistency check values: `c_v`, then `c_u_i` for each i.
+pub fn check_values(p: &Prover, ui: &[Vec<Fe>], seed: &[u8; 32]) -> Vec<Fe> {
+    let g = check_gamma(seed);
+    let mut cv = p.state[POS_CHECK][1];
+    for j in 0..LEN - 1 {
+        cv = cv.add(&g[j].mul(&p.state[j][1]));
+    }
+    let mut out = vec![cv];
+    for i in 0..K {
+        out.push(ui[i][POS_CHECK].add(&fp25519::dot(&g, &ui[i][..LEN - 1])));
+    }
+    out
+}
+
+/// Client: `c_u_i + h_i c_v = o_i[check] + <gamma, o_i>` for every i.
+pub fn verify_check_values(oi: &[Vec<Fe>], hi: &[Fe], seed: &[u8; 32], c: &[Fe]) -> bool {
+    if c.len() != K + 1 {
+        return false;
+    }
+    let g = check_gamma(seed);
+    let mut bad = 0u8;
+    for i in 0..K {
+        let lhs = c[1 + i].add(&hi[i].mul(&c[0]));
+        let rhs = oi[i][POS_CHECK].add(&fp25519::dot(&g, &oi[i][..LEN - 1]));
+        bad |= 1 ^ lhs.ct_eq(&rhs);
+    }
+    bad == 0
+}
+
+fn scalars(seed: &[u8; 32]) -> Vec<Fe> {
+    vole_plus::expand(seed, b"opaque-lattice/quicksilver/lincomb/v1", LCOM + 2)
+}
+
+/// Server: the coefficients of degrees 0..=4 of the combined constraint
+/// polynomial. `gamma` is VOLE+'s hashing key (LEVAL + 1 entries) and
+/// `off` the OPRF's offsets.
+pub fn prove(p: &Prover, gamma: &[Fe], off: &[Fe], seed: &[u8; 32]) -> Vec<Fe> {
+    let st = |j: usize| -> Vec<Fe> { vec![p.state[j][0], p.state[j][1]] };
+    let sc = scalars(seed);
+    let a2: Vec<Vec<Fe>> = (0..LEVAL).map(|i| pmul(&st(POS_A + i), &st(POS_A + i))).collect();
+    let mut pu = vec![Fe::zero(); 6];
+    let mut pv = vec![Fe::zero(); 5];
+    for i in 0..LEVAL {
+        let mut kl = st(POS_K);
+        kl[1] = kl[1].add(&off[i]);
+        // v_0 = a_0^2 is homogenized by X^2.
+        let vi = if i == 0 { a2[0].clone() } else { pmul(&a2[i], &a2[i - 1]) };
+        let shift = if i == 0 { 2 } else { 0 };
+        padd(&mut pv, &vi, &gamma[i], shift);
+        padd(&mut pu, &pmul(&vi, &kl), &gamma[i], shift);
+    }
+    padd(&mut pu, &st(POS_RU), &Fe::one(), 4);
+    padd(&mut pv, &st(POS_RV), &Fe::one(), 3);
+    let mut check = pu;
+    padd(&mut check, &pv, &sc[0], 1);
+    for i in 0..LCOM {
+        let mut kl = st(POS_K);
+        kl[1] = kl[1].add(&off[LEVAL + i]);
+        let ss = pmul(&st(POS_S + i), &st(POS_S + i));
+        padd(&mut check, &pmul(&kl, &ss), &sc[1 + i], 2);
+    }
+    padd(&mut check, &pmul(&st(POS_A + LEVAL - 1), &st(POS_AINV)), &sc[LCOM + 1], 3);
+    for m in 0..4 {
+        padd(&mut check, &st(POS_MASK + m), &Fe::one(), m);
+    }
+    check.truncate(5);
+    check
+}
+
+/// Client: check the proof against `e` (the LCOM symbols the server sent)
+/// and VOLE+'s `c_u`, `c_v`.
+pub fn verify(v: &Verifier, gamma: &[Fe], off: &[Fe], seed: &[u8; 32], e: &[u8], cu: &Fe, cv: &Fe, coefs: &[Fe]) -> bool {
+    if coefs.len() != 5 || e.len() != LCOM {
+        return false;
+    }
+    let mut valid = 1u8;
+    for &x in e {
+        // Only 0, 1 and 255 are Legendre symbols.
+        valid &= ((x == 0) | (x == 1) | (x == 255)) as u8;
+    }
+    let sc = scalars(seed);
+    let d = &v.delta;
+    let d2 = d.square();
+    let d3 = d2.mul(d);
+    let d4 = d2.square();
+    let d5 = d4.mul(d);
+    let q = &v.state;
+    let a2: Vec<Fe> = (0..LEVAL).map(|i| q[POS_A + i].square()).collect();
+    let mut uc = Fe::zero();
+    let mut vc = Fe::zero();
+    for i in 0..LEVAL {
+        let kl = q[POS_K].add(&d.mul(&off[i]));
+        let t = if i == 0 { a2[0].mul(&d2) } else { a2[i].mul(&a2[i - 1]) };
+        let t = gamma[i].mul(&t);
+        vc = vc.add(&t);
+        uc = uc.add(&t.mul(&kl));
+    }
+    uc = uc.add(&d4.mul(&q[POS_RU])).sub(&d5.mul(cu));
+    vc = vc.add(&d3.mul(&q[POS_RV])).sub(&d4.mul(cv));
+    let mut check = uc.add(&sc[0].mul(d).mul(&vc));
+    for i in 0..LCOM {
+        let kl = q[POS_K].add(&d.mul(&off[LEVAL + i]));
+        let ce = kl.mul(&q[POS_S + i].square()).sub(&fp25519::encode_symbol(e[i]).mul(&d3));
+        check = check.add(&d2.mul(&sc[1 + i]).mul(&ce));
+    }
+    let ac = q[POS_A + LEVAL - 1].mul(&q[POS_AINV]).sub(&d2);
+    check = check.add(&d3.mul(&sc[LCOM + 1]).mul(&ac));
+    let mut dk = Fe::one();
+    for m in 0..4 {
+        check = check.add(&dk.mul(&q[POS_MASK + m]));
+        dk = dk.mul(d);
+    }
+    let mut eval = coefs[4];
+    for i in (0..4).rev() {
+        eval = eval.mul(d).add(&coefs[i]);
+    }
+    valid & eval.ct_eq(&check) == 1
+}

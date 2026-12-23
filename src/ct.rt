@@ -14,7 +14,7 @@
 //! resolution of 1 ns, as Rattle has no vDSO call and no `rdtsc`. Short targets run many
 //! times in each sample.
 
-use crate::{aes, argon2, gc, hkdf, hmac, mldsa, mlkem, ot, rng};
+use crate::{aes, argon2, fp25519, gc, ggm, hkdf, hmac, legendre_oprf as lo, mldsa, mlkem, ot, rng, softspoken};
 use mlkem::{CT_LEN, DK_LEN};
 use std::hint::black_box;
 use std::time::Instant;
@@ -375,6 +375,127 @@ fn signatures(h: &mut Harness) {
     );
 }
 
+fn legendre(h: &mut Harness) {
+    use fp25519::Fe;
+    let fe = |b: &[u8; 32]| Fe::from_bytes(b);
+    let a: [u8; 32] = rng::bytes();
+    let b: [u8; 32] = rng::bytes();
+    h.pools("legendre/fp25519 mul: fixed vs random operands", Expect::Constant, 500_000, |c| (fixed_or_random(c, &a), fixed_or_random(c, &b)), |x| {
+        let (p, q) = (fe(&x.0), fe(&x.1));
+        for _ in 0..8 {
+            black_box(black_box(&p).mul(black_box(&q)));
+        }
+    });
+    h.pools("legendre/fp25519 invert: fixed vs random", Expect::Constant, 50_000, |c| fixed_or_random(c, &a), |x| fe(x).invert());
+    h.pools("legendre/fp25519 legendre: fixed vs random", Expect::Constant, 50_000, |c| fixed_or_random(c, &a), |x| fe(x).legendre());
+    // Squares against non-squares: the symbol itself is the secret here.
+    let of_symbol = |c: usize| loop {
+        let x: [u8; 32] = rng::bytes();
+        if fe(&x).legendre() == [1u8, 255][c] {
+            return x;
+        }
+    };
+    h.pools("legendre/fp25519 legendre_with_s: square vs non-square", Expect::Constant, 30_000, of_symbol, |x| fe(x).legendre_with_s());
+
+    // Small-set VOLE and the punctured PRF: the client's point.
+    let leaves: Vec<ggm::Block> = (0..ggm::LEAVES).map(|_| rng::bytes()).collect();
+    let point = rng::below(ggm::LEAVES as u64) as usize;
+    h.pools("legendre/softspoken::receiver: fixed vs random point", Expect::Constant, 3_000, |c| if c == 0 { point } else { rng::below(ggm::LEAVES as u64) as usize }, |p| {
+        softspoken::receiver(&leaves, *p, 4)
+    });
+    let ots: Vec<ggm::Block> = (0..ggm::DEPTH).map(|_| rng::bytes()).collect();
+    let msg: Vec<[ggm::Block; 2]> = (0..ggm::DEPTH).map(|_| [rng::bytes(), rng::bytes()]).collect();
+    let fixed: [bool; ggm::DEPTH] = [true, false, false, true, true, false, true, false];
+    h.pools(
+        "legendre/ggm::receive: fixed vs random choices",
+        Expect::Constant,
+        3_000,
+        |c| if c == 0 { fixed } else { core::array::from_fn(|_| rng::below(2) == 1) },
+        |ch| ggm::receive(1, ch, &ots, &msg),
+    );
+
+    let heavy = [
+        "legendre/server_start: fixed vs random key",
+        "legendre/server_respond: fixed vs random key",
+        "legendre/client_input: two inputs (H1 and the checks)",
+        "legendre/client_input_hashed: two inputs",
+        "legendre/client_receive and client_finish: two inputs",
+    ];
+    if !heavy.iter().any(|n| h.wants(n)) {
+        return;
+    }
+    // States after message 5 of one honest run; the targets continue clones.
+    let key = lo::Key::generate();
+    let (mut ss, sot, m1) = lo::server_start(&key);
+    let (mut cs, m2) = lo::client_respond(&m1).unwrap();
+    let m3 = lo::server_commit(&mut ss, sot, &m2).unwrap();
+    let m4 = lo::client_challenge(&mut cs, &m3).unwrap();
+    let m5 = lo::server_checks(&mut ss, &m4).unwrap();
+    let fixed_key = lo::Key::generate().k;
+
+    h.measure(
+        "legendre/server_start: fixed vs random key",
+        Expect::Constant,
+        600,
+        |c, _| {
+            let r = Fe::random();
+            lo::Key { k: if c == 0 { fixed_key } else { r } }
+        },
+        |k| lo::server_start(&k),
+    );
+    let m6 = lo::client_input_hashed(&mut cs.clone(), &m5, b"x", Fe::one()).unwrap();
+    h.measure(
+        "legendre/server_respond: fixed vs random key",
+        Expect::Constant,
+        3_000,
+        |c, _| {
+            let mut s = ss.clone();
+            // Both classes draw a random value, so that the system call in
+            // `rng` warms or cools the caches equally before the timed run.
+            let r = Fe::random();
+            s.k = if c == 0 { fixed_key } else { r };
+            for i in 0..lo::LEVAL {
+                s.u[i] = s.k.add(&s.off[i]).mul(&s.v[i]);
+            }
+            s
+        },
+        |mut s| lo::server_respond(&mut s, &m6),
+    );
+    let inputs = [&b"hunter2"[..], &b"correct horse battery"[..]];
+    let hs = [lo::h1(inputs[0]), lo::h1(inputs[1])];
+    h.measure(
+        "legendre/client_input: two inputs (H1 and the checks)",
+        Expect::Constant,
+        600,
+        |c, _| (cs.clone(), c),
+        |(mut c, i)| lo::client_input(&mut c, &m5, inputs[i]),
+    );
+    h.measure(
+        "legendre/client_input_hashed: two inputs",
+        Expect::Constant,
+        3_000,
+        |c, _| (cs.clone(), c),
+        |(mut c, i)| lo::client_input_hashed(&mut c, &m5, inputs[i], hs[i]),
+    );
+    h.measure(
+        "legendre/client_receive and client_finish: two inputs",
+        Expect::Constant,
+        1_000,
+        |c, _| {
+            let mut s = ss.clone();
+            let mut cl = cs.clone();
+            let m6 = lo::client_input_hashed(&mut cl, &m5, inputs[c], hs[c]).unwrap();
+            let m7 = lo::server_respond(&mut s, &m6);
+            (s, cl, m7)
+        },
+        |(s, mut cl, m7)| {
+            let m8 = lo::client_receive(&mut cl, &m7);
+            let m9 = lo::server_prove(&s, &m8).unwrap();
+            lo::client_finish(cl, &m9)
+        },
+    );
+}
+
 /// Runs the targets whose name contains `filter`. Returns how many gave a result that they
 /// should not have.
 pub fn run(filter: &str) -> u32 {
@@ -385,6 +506,7 @@ pub fn run(filter: &str) -> u32 {
     garbled_circuit(&mut h);
     oblivious_transfer(&mut h);
     signatures(&mut h);
+    legendre(&mut h);
     println!("unexpected: {}", h.unexpected);
     h.unexpected
 }

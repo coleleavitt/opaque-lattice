@@ -1,0 +1,118 @@
+//! VOLE+ (Appendix E and Fig. 13 of the 2Hash paper, eprint 2024/450):
+//! from `k` small-set VOLEs `o_i = u_i + h_i v_i` with `h_i` in {0..255},
+//! one VOLE `o = u + h v` for the client's input `h` and the server's
+//! vectors `u, v`, plus the hashing key `gamma` and the check values
+//! `c_u = <gamma, u> + r_u`, `c_v = <gamma, v> + r_v`.
+//!
+//! The server derandomizes every `v_i` to `v_0`; the client checks that it
+//! did with one random linear combination per instance. A cheating server
+//! passes a check only by guessing `h_i`, so it learns some `h_i` (selective
+//! failure); `k > (log p + 2s) / log 256` leaves the combination
+//! `sum lambda_i h_i` with enough entropy (Theorem 2 of the paper).
+//!
+//! All vectors here have `len + 1` entries: the last carries `r_u`, `r_v`,
+//! and `gamma`'s last entry is 1.
+
+use crate::fp25519::{self, Fe};
+use crate::keccak;
+
+/// k = ceil((2 s + log p) / log |S|) with s = 64, log p = 255, |S| = 256.
+pub const K: usize = (2 * 64 + 255 + 7) / 8;
+
+pub fn expand(seed: &[u8; 32], domain: &[u8], n: usize) -> Vec<Fe> {
+    let mut s = keccak::Sponge::shake128();
+    s.absorb(domain);
+    s.absorb(seed);
+    let mut b = [0u8; 64];
+    (0..n)
+        .map(|_| {
+            s.squeeze(&mut b);
+            Fe::from_wide(&b)
+        })
+        .collect()
+}
+
+pub fn gamma(seed: &[u8; 32], len: usize) -> Vec<Fe> {
+    let mut g = expand(seed, b"opaque-lattice/vole+/gamma/v1", len);
+    g.push(Fe::one());
+    g
+}
+
+pub fn lambda(seed: &[u8; 32]) -> Vec<Fe> {
+    expand(seed, b"opaque-lattice/vole+/lambda/v1", K)
+}
+
+/// Server: `v_0 - v_i` for i = 1..k.
+pub fn derandomize(vi: &[Vec<Fe>]) -> Vec<Vec<Fe>> {
+    (1..vi.len()).map(|i| vi[0].iter().zip(vi[i].iter()).map(|(a, b)| a.sub(b)).collect()).collect()
+}
+
+/// Client: `o_i += h_i (v_0 - v_i)`, so `o_i = u_i + h_i v_0`.
+pub fn apply_derandomization(oi: &mut [Vec<Fe>], hi: &[Fe], d: &[Vec<Fe>]) {
+    for i in 1..oi.len() {
+        for j in 0..oi[i].len() {
+            oi[i][j] = oi[i][j].add(&hi[i].mul(&d[i - 1][j]));
+        }
+    }
+}
+
+/// Server: `<gamma, u_i>` for every i, then `<gamma, v_0>`.
+pub fn check_values(ui: &[Vec<Fe>], v0: &[Fe], gamma: &[Fe]) -> Vec<Fe> {
+    let mut c: Vec<Fe> = ui.iter().map(|u| fp25519::dot(gamma, u)).collect();
+    c.push(fp25519::dot(gamma, v0));
+    c
+}
+
+/// Client: every check `c_ui + h_i c_v1 = <gamma, o_i>`, without an early exit.
+pub fn verify_checks(oi: &[Vec<Fe>], hi: &[Fe], gamma: &[Fe], c: &[Fe]) -> bool {
+    if c.len() != oi.len() + 1 {
+        return false;
+    }
+    let cv1 = &c[oi.len()];
+    let mut bad = 0u8;
+    for i in 0..oi.len() {
+        let lhs = c[i].add(&hi[i].mul(cv1));
+        bad |= 1 ^ lhs.ct_eq(&fp25519::dot(gamma, &oi[i]));
+    }
+    bad == 0
+}
+
+/// Client: `Delta' = h - sum lambda_i h_i`.
+pub fn delta_prime(h: &Fe, hi: &[Fe], lambda: &[Fe]) -> Fe {
+    h.sub(&fp25519::dot(lambda, hi))
+}
+
+/// Server: `u' = Delta' v_0 - sum lambda_i u_i + (u || r_u)` and
+/// `v' = (v || r_v) - v_0`.
+pub fn respond(u: &[Fe], v: &[Fe], ru: &Fe, rv: &Fe, ui: &[Vec<Fe>], v0: &[Fe], lambda: &[Fe], dp: &Fe) -> (Vec<Fe>, Vec<Fe>) {
+    let n = v0.len();
+    let mut up = Vec::with_capacity(n);
+    let mut vp = Vec::with_capacity(n);
+    for j in 0..n {
+        let mut acc = dp.mul(&v0[j]);
+        for i in 0..ui.len() {
+            acc = acc.sub(&lambda[i].mul(&ui[i][j]));
+        }
+        let (uj, vj) = if j + 1 < n { (u[j], v[j]) } else { (*ru, *rv) };
+        up.push(acc.add(&uj));
+        vp.push(vj.sub(&v0[j]));
+    }
+    (up, vp)
+}
+
+/// Client: `(o, c_u, c_v)` with `o = u + h v` (len entries).
+pub fn output(h: &Fe, oi: &[Vec<Fe>], lambda: &[Fe], up: &[Fe], vp: &[Fe], gamma: &[Fe], cv1: &Fe) -> (Vec<Fe>, Fe, Fe) {
+    let n = up.len();
+    let mut o = Vec::with_capacity(n);
+    for j in 0..n {
+        let mut acc = up[j].add(&h.mul(&vp[j]));
+        for i in 0..oi.len() {
+            acc = acc.add(&lambda[i].mul(&oi[i][j]));
+        }
+        o.push(acc);
+    }
+    let cv = fp25519::dot(gamma, vp).add(cv1);
+    let cu = fp25519::dot(gamma, &o).sub(&h.mul(&cv));
+    o.truncate(n - 1);
+    (o, cu, cv)
+}

@@ -166,10 +166,16 @@ pub fn registration_respond(setup: &ServerSetup, req: &RegistrationRequest, cred
 
 /// Returns the record to upload and the export key.
 pub fn registration_finish(state: RegistrationState, resp: &RegistrationResponse, ids: Identities) -> Option<(RegistrationRecord, [u8; 64])> {
-    let rwd = Secret(ksf::harden(&gc_oprf::finalize(state.oprf, &resp.oprf)?, state.ksf));
-    let (envelope, keys) = envelope::store(&rwd, &resp.server_public_key, ids.server, ids.client);
+    let oprf_output = gc_oprf::finalize(state.oprf, &resp.oprf)?;
+    Some(make_record(&oprf_output, state.ksf, &resp.server_public_key, ids))
+}
+
+/// The record and export key from an OPRF output, whichever OPRF made it.
+pub fn make_record(oprf_output: &[u8; 64], ksf: KsfParams, server_public_key: &[u8; mldsa::PK_LEN], ids: Identities) -> (RegistrationRecord, [u8; 64]) {
+    let rwd = Secret(ksf::harden(oprf_output, ksf));
+    let (envelope, keys) = envelope::store(&rwd, server_public_key, ids.server, ids.client);
     let record = RegistrationRecord { client_public_key: keys.public, masking_key: envelope::masking_key(&rwd), envelope };
-    Some((record, keys.export_key))
+    (record, keys.export_key)
 }
 
 // ---------------- login ----------------
@@ -180,8 +186,8 @@ pub struct KE1 {
     pub client_ephemeral: [u8; mlkem::EK_LEN],
 }
 
-pub struct KE2 {
-    pub oprf: gc_oprf::Response,
+/// The server's AKE message, whichever OPRF ran before it.
+pub struct AuthResponse {
     pub masking_nonce: [u8; NONCE_LEN],
     pub masked_response: Vec<u8>,
     pub server_nonce: [u8; NONCE_LEN],
@@ -189,6 +195,11 @@ pub struct KE2 {
     pub ct_static: [u8; mlkem::CT_LEN],
     pub server_mac: [u8; 64],
     pub signature: [u8; mldsa::SIG_LEN],
+}
+
+pub struct KE2 {
+    pub oprf: gc_oprf::Response,
+    pub auth: AuthResponse,
 }
 
 pub struct KE3 {
@@ -208,24 +219,19 @@ impl KE1 {
     }
 }
 
-impl KE2 {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        Writer::new(tag::KE2)
-            .var(&self.oprf.to_bytes())
-            .bytes(&self.masking_nonce)
+impl AuthResponse {
+    pub fn write(&self, w: &mut Writer) {
+        w.bytes(&self.masking_nonce)
             .var(&self.masked_response)
             .bytes(&self.server_nonce)
             .bytes(&self.ct_ephemeral)
             .bytes(&self.ct_static)
             .bytes(&self.server_mac)
-            .bytes(&self.signature)
-            .finish()
+            .bytes(&self.signature);
     }
 
-    pub fn from_bytes(b: &[u8]) -> Option<KE2> {
-        let mut r = Reader::new(b, tag::KE2)?;
-        let ke2 = KE2 {
-            oprf: gc_oprf::Response::from_bytes(r.var()?)?,
+    pub fn read(r: &mut Reader) -> Option<AuthResponse> {
+        Some(AuthResponse {
             masking_nonce: r.array()?,
             masked_response: r.var()?.to_vec(),
             server_nonce: r.array()?,
@@ -233,9 +239,24 @@ impl KE2 {
             ct_static: r.array()?,
             server_mac: r.array()?,
             signature: r.array()?,
-        };
+        })
+    }
+}
+
+impl KE2 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::KE2);
+        w.var(&self.oprf.to_bytes());
+        self.auth.write(&mut w);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<KE2> {
+        let mut r = Reader::new(b, tag::KE2)?;
+        let oprf = gc_oprf::Response::from_bytes(r.var()?)?;
+        let auth = AuthResponse::read(&mut r)?;
         r.end()?;
-        Some(ke2)
+        Some(KE2 { oprf, auth })
     }
 }
 
@@ -252,13 +273,25 @@ impl KE3 {
     }
 }
 
+/// The client's AKE state: its nonce and ephemeral key pair.
+pub struct AuthClient {
+    pub client_nonce: [u8; NONCE_LEN],
+    pub ephemeral_ek: [u8; mlkem::EK_LEN],
+    ephemeral_dk: Secret<{ mlkem::DK_LEN }>,
+}
+
+impl AuthClient {
+    pub fn new() -> AuthClient {
+        let (ephemeral_ek, dk) = mlkem::keygen();
+        AuthClient { client_nonce: rng::bytes(), ephemeral_ek, ephemeral_dk: Secret(dk) }
+    }
+}
+
 pub struct ClientLoginState {
     oprf: gc_oprf::ClientState,
     ksf: KsfParams,
     oprf_request: [u8; 32],
-    client_nonce: [u8; NONCE_LEN],
-    ephemeral_ek: [u8; mlkem::EK_LEN],
-    ephemeral_dk: Secret<{ mlkem::DK_LEN }>,
+    auth: AuthClient,
 }
 
 pub struct ServerLoginState {
@@ -341,36 +374,49 @@ fn client_mac_input(th: &[u8; 64], server_mac: &[u8; 64]) -> Vec<u8> {
 
 pub fn login_start(password: &[u8], credential_id: &[u8], ksf: KsfParams) -> (ClientLoginState, KE1) {
     let (oprf, req) = gc_oprf::blind(&oprf_input(password, credential_id, ksf)[..]);
-    let (ephemeral_ek, ephemeral_dk) = mlkem::keygen();
-    let client_nonce: [u8; NONCE_LEN] = rng::bytes();
-    let state = ClientLoginState { oprf, ksf, oprf_request: req.digest(), client_nonce, ephemeral_ek, ephemeral_dk: Secret(ephemeral_dk) };
-    (state, KE1 { oprf: req, client_nonce, client_ephemeral: ephemeral_ek })
+    let auth = AuthClient::new();
+    let ke1 = KE1 { oprf: req, client_nonce: auth.client_nonce, client_ephemeral: auth.ephemeral_ek };
+    (ClientLoginState { oprf, ksf, oprf_request: ke1.oprf.digest(), auth }, ke1)
 }
 
 /// `None` if KE1 is malformed.
 pub fn login_respond(setup: &ServerSetup, record: &RegistrationRecord, credential_id: &[u8], ke1: &KE1, ids: Identities) -> Option<(ServerLoginState, KE2)> {
     let key = gc_oprf::derive_key(&setup.oprf_seed, credential_id);
     let oprf = gc_oprf::evaluate(&key, &ke1.oprf)?;
+    let (state, auth) = respond_auth(setup, record, ids, &ke1.oprf.digest(), &oprf.digest(), &ke1.client_nonce, &ke1.client_ephemeral)?;
+    Some((state, KE2 { oprf, auth }))
+}
 
+/// The server's AKE, after any OPRF. `oprf_request` and `oprf_response` are
+/// digests of the OPRF messages each way, bound into the transcript.
+pub fn respond_auth(
+    setup: &ServerSetup,
+    record: &RegistrationRecord,
+    ids: Identities,
+    oprf_request: &[u8; 32],
+    oprf_response: &[u8; 32],
+    client_nonce: &[u8; NONCE_LEN],
+    client_ephemeral: &[u8; mlkem::EK_LEN],
+) -> Option<(ServerLoginState, AuthResponse)> {
     let masking_nonce: [u8; NONCE_LEN] = rng::bytes();
     let mut plain = setup.public_key.to_vec();
     plain.extend_from_slice(&record.envelope.nonce);
     plain.extend_from_slice(&record.envelope.auth_tag);
     let masked_response = envelope::mask(&record.masking_key, &masking_nonce, &plain);
 
-    let (ct_ephemeral, ss_e) = mlkem::encaps(&ke1.client_ephemeral)?;
+    let (ct_ephemeral, ss_e) = mlkem::encaps(client_ephemeral)?;
     let (ct_static, ss_s) = mlkem::encaps(&record.client_public_key)?;
     let (ss_e, ss_s) = (Secret(ss_e), Secret(ss_s));
     let server_nonce: [u8; NONCE_LEN] = rng::bytes();
 
-    let th = transcript(&setup.public_key, &record.client_public_key, ids, &ke1.oprf.digest(), &ke1.client_nonce, &ke1.client_ephemeral, &oprf.digest(), &masking_nonce, &masked_response, &server_nonce, &ct_ephemeral, &ct_static);
+    let th = transcript(&setup.public_key, &record.client_public_key, ids, oprf_request, client_nonce, client_ephemeral, oprf_response, &masking_nonce, &masked_response, &server_nonce, &ct_ephemeral, &ct_static);
     let keys = derive_keys(&ss_e, &ss_s, &th);
     let server_mac = hmac::hmac_sha512(&keys.server_mac, &th);
     let signature = mldsa::sign(&setup.secret_key, &client_mac_input(&th, &server_mac), SIG_CONTEXT);
     let expected_client_mac = hmac::hmac_sha512(&keys.client_mac, &client_mac_input(&th, &server_mac));
 
-    let ke2 = KE2 { oprf, masking_nonce, masked_response, server_nonce, ct_ephemeral, ct_static, server_mac, signature };
-    Some((ServerLoginState { expected_client_mac, session_key: keys.session_key }, ke2))
+    let auth = AuthResponse { masking_nonce, masked_response, server_nonce, ct_ephemeral, ct_static, server_mac, signature };
+    Some((ServerLoginState { expected_client_mac, session_key: keys.session_key }, auth))
 }
 
 pub struct ClientLoginResult {
@@ -388,30 +434,41 @@ impl Drop for ClientLoginResult {
 
 /// `None` on a wrong password or any tampering.
 pub fn login_finish(state: ClientLoginState, ke2: &KE2, ids: Identities) -> Option<(KE3, ClientLoginResult)> {
-    let oprf_response = ke2.oprf.digest();
     let rwd = Secret(ksf::harden(&gc_oprf::finalize(state.oprf, &ke2.oprf)?, state.ksf));
-    if ke2.masked_response.len() != MASKED_LEN {
+    finish_auth(&state.auth, &rwd, &state.oprf_request, &ke2.oprf.digest(), &ke2.auth, ids)
+}
+
+/// The client's AKE, after any OPRF, given the randomized password.
+pub fn finish_auth(
+    auth: &AuthClient,
+    rwd: &Secret<64>,
+    oprf_request: &[u8; 32],
+    oprf_response: &[u8; 32],
+    resp: &AuthResponse,
+    ids: Identities,
+) -> Option<(KE3, ClientLoginResult)> {
+    if resp.masked_response.len() != MASKED_LEN {
         return None;
     }
-    let plain = envelope::mask(&Secret(envelope::masking_key(&rwd)), &ke2.masking_nonce, &ke2.masked_response);
+    let plain = envelope::mask(&Secret(envelope::masking_key(rwd)), &resp.masking_nonce, &resp.masked_response);
     let server_pk: [u8; mldsa::PK_LEN] = plain[..mldsa::PK_LEN].try_into().unwrap();
     let env = Envelope {
         nonce: plain[mldsa::PK_LEN..mldsa::PK_LEN + NONCE_LEN].try_into().unwrap(),
         auth_tag: plain[mldsa::PK_LEN + NONCE_LEN..].try_into().unwrap(),
     };
-    let client = envelope::recover(&rwd, &server_pk, &env, ids.server, ids.client)?;
+    let client = envelope::recover(rwd, &server_pk, &env, ids.server, ids.client)?;
 
-    let th = transcript(&server_pk, &client.public, ids, &state.oprf_request, &state.client_nonce, &state.ephemeral_ek, &oprf_response, &ke2.masking_nonce, &ke2.masked_response, &ke2.server_nonce, &ke2.ct_ephemeral, &ke2.ct_static);
-    if !mldsa::verify(&server_pk, &client_mac_input(&th, &ke2.server_mac), SIG_CONTEXT, &ke2.signature) {
+    let th = transcript(&server_pk, &client.public, ids, oprf_request, &auth.client_nonce, &auth.ephemeral_ek, oprf_response, &resp.masking_nonce, &resp.masked_response, &resp.server_nonce, &resp.ct_ephemeral, &resp.ct_static);
+    if !mldsa::verify(&server_pk, &client_mac_input(&th, &resp.server_mac), SIG_CONTEXT, &resp.signature) {
         return None;
     }
-    let ss_e = Secret(mlkem::decaps(&state.ephemeral_dk, &ke2.ct_ephemeral));
-    let ss_s = Secret(mlkem::decaps(&client.private, &ke2.ct_static));
+    let ss_e = Secret(mlkem::decaps(&auth.ephemeral_dk, &resp.ct_ephemeral));
+    let ss_s = Secret(mlkem::decaps(&client.private, &resp.ct_static));
     let keys = derive_keys(&ss_e, &ss_s, &th);
-    if !hmac::ct_eq(&hmac::hmac_sha512(&keys.server_mac, &th), &ke2.server_mac) {
+    if !hmac::ct_eq(&hmac::hmac_sha512(&keys.server_mac, &th), &resp.server_mac) {
         return None;
     }
-    let client_mac = hmac::hmac_sha512(&keys.client_mac, &client_mac_input(&th, &ke2.server_mac));
+    let client_mac = hmac::hmac_sha512(&keys.client_mac, &client_mac_input(&th, &resp.server_mac));
     Some((KE3 { client_mac }, ClientLoginResult { session_key: keys.session_key, export_key: client.export_key, server_public_key: server_pk }))
 }
 

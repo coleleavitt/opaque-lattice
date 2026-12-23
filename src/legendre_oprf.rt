@@ -1,0 +1,681 @@
+//! The 2Hash Legendre OPRF of Beullens, Dodgson, Faller and Hesse
+//! (EUROCRYPT 2025, eprint 2024/450), the second OPRF of this crate. It is
+//! UC-secure against a malicious client **and a malicious server**, which
+//! the garbled-circuit OPRF (`gc_oprf`) is not.
+//!
+//! `F_K(x) = H2(f_LSeq(H1(x), K), x)` with
+//! `f_LSeq(h, K) = ( ((K + l_i) / p) )_{i < LCOM} || ( ((h + K + l'_i) / p) )_{i < LEVAL}`,
+//! Legendre symbols modulo p = 2^255 - 19. The first LCOM symbols do not
+//! depend on the input: they are `fpub(K)`, a commitment to the key.
+//!
+//! Parameters (§5.2 of the paper): LEVAL = 128, LCOM = 493, statistical
+//! security 64, small-set VOLE domain 2^8, H1 slowed down by 2^16.
+//!
+//! The protocol is Fig. 6 of the paper: the server commits to its witness
+//! (K, a, s, r_u, r_v, a_last^-1) in a Quicksilver proof (`quicksilver`),
+//! VOLE+ (`vole_plus`) gives the client `o = u + h v` with
+//! `v = a^2 * shift(a^2)`, `u = (K + l') * v`, whose Legendre symbols are those
+//! of `h + K + l'`, and the proof shows that u, v and the sent symbols e are
+//! consistent with the committed K. Both VOLEs come from small-set VOLEs
+//! (`softspoken`) on punctured PRFs (`ggm`), on OT extension (`ot_ext`) from
+//! 128 ML-KEM base OTs (`ot`). Nine messages, the server sends the first.
+
+use crate::fp25519::Fe;
+use crate::{blake2b, hkdf, keccak, zeroize};
+
+pub const LEVAL: usize = 128;
+pub const LCOM: usize = 493;
+pub const OUTPUT_LEN: usize = 64;
+
+/// The server's key for one credential. Wiped when dropped.
+pub struct Key {
+    pub k: Fe,
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        zeroize::wipe(&mut self.k.0);
+    }
+}
+
+impl Key {
+    pub fn generate() -> Key {
+        Key { k: Fe::random() }
+    }
+}
+
+/// The public offsets: `l'` (LEVAL of them) then `l` (LCOM), SHAKE256 of a
+/// fixed string, 64 bytes reduced per offset.
+pub fn offsets() -> Vec<Fe> {
+    let mut s = keccak::Sponge::shake256();
+    s.absorb(b"opaque-lattice/legendre-oprf/offsets/v1");
+    let mut out = Vec::with_capacity(LEVAL + LCOM);
+    let mut b = [0u8; 64];
+    for _ in 0..LEVAL + LCOM {
+        s.squeeze(&mut b);
+        out.push(Fe::from_wide(&b));
+    }
+    out
+}
+
+/// H1, as in the reference implementation: BLAKE2b-256 of x, then 2^16
+/// rounds of BLAKE2b-256 with the round counter XORed into the first two
+/// bytes. The slowdown is what lets the paper use a 255-bit prime.
+pub fn h1(x: &[u8]) -> Fe {
+    let mut h = [0u8; 32];
+    blake2b::blake2b(x, &mut h);
+    for i in 0..(1u32 << 16) {
+        h[0] ^= i as u8;
+        h[1] ^= (i >> 8) as u8;
+        let prev = h;
+        blake2b::blake2b(&prev, &mut h);
+    }
+    let f = Fe::from_bytes(&h);
+    zeroize::wipe(&mut h);
+    f
+}
+
+/// H2: BLAKE2b-512 of the LCOM + LEVAL symbol bytes, then x.
+pub fn h2(symbols: &[u8], x: &[u8]) -> [u8; OUTPUT_LEN] {
+    let mut b = blake2b::Blake2b::new(OUTPUT_LEN);
+    b.update(symbols);
+    b.update(x);
+    let mut out = [0u8; OUTPUT_LEN];
+    b.finalize_into(&mut out);
+    out
+}
+
+/// `fpub(K)`: the Legendre symbols of `K + l_i`, the key commitment.
+pub fn fpub(key: &Key) -> Vec<u8> {
+    fpub_with(&offsets(), &key.k)
+}
+
+fn fpub_with(off: &[Fe], k: &Fe) -> Vec<u8> {
+    let mut e = Vec::with_capacity(LCOM);
+    for i in 0..LCOM {
+        e.push(k.add(&off[LEVAL + i]).legendre());
+    }
+    e
+}
+
+/// `f_LSeq(h, K)`: LCOM + LEVAL symbol bytes.
+pub fn f_lseq(off: &[Fe], h: &Fe, k: &Fe) -> Vec<u8> {
+    let mut e = fpub_with(off, k);
+    let hk = h.add(k);
+    for i in 0..LEVAL {
+        e.push(hk.add(&off[i]).legendre());
+    }
+    e
+}
+
+/// The PRF with the key in the clear.
+pub fn eval(key: &Key, x: &[u8]) -> [u8; OUTPUT_LEN] {
+    let off = offsets();
+    let h = h1(x);
+    h2(&f_lseq(&off, &h, &key.k), x)
+}
+
+/// The per-credential key, as in RFC 9807's `DeriveKeyPair(seed, id)`.
+pub fn derive_key(oprf_seed: &[u8; 64], credential_id: &[u8]) -> Key {
+    let mut prk = hkdf::extract(b"opaque-lattice/legendre-oprf/key/v1", oprf_seed);
+    let mut wide: [u8; 64] = hkdf::expand(&prk, credential_id, 64).try_into().unwrap();
+    let k = Fe::from_wide(&wide);
+    zeroize::wipe(&mut prk);
+    zeroize::wipe(&mut wide);
+    Key { k }
+}
+
+// ---------------- the protocol ----------------
+
+use crate::fp25519::BYTES as FE;
+use crate::ggm::{self, Block};
+use crate::wire::{Reader, Writer, tag};
+use crate::{ot, quicksilver as qs, rng, softspoken, vole_plus as vp};
+
+/// Small-set VOLE instances: the proof's, then VOLE+'s.
+pub const TREES: usize = qs::K + vp::K;
+pub const EXT_OTS: usize = TREES * ggm::DEPTH;
+
+fn put_fes(w: &mut Writer, v: &[Fe]) {
+    for x in v {
+        w.bytes(&x.to_bytes());
+    }
+}
+
+/// A canonical field element, or `None`.
+fn get_fe(r: &mut Reader) -> Option<Fe> {
+    let b: [u8; 32] = r.array()?;
+    let f = Fe::from_bytes(&b);
+    if f.to_bytes() == b { Some(f) } else { None }
+}
+
+fn get_fes(r: &mut Reader, n: usize) -> Option<Vec<Fe>> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(get_fe(r)?);
+    }
+    Some(v)
+}
+
+/// Message 1, server: session id and the base-OT request.
+pub struct Msg1 {
+    pub sid: [u8; 32],
+    pub base: ot::Request,
+}
+/// Message 2, client: the base-OT response and the extension columns.
+pub struct Msg2 {
+    pub base: ot::Response,
+    pub ext: ggm::ExtMessage,
+}
+/// Message 3, server: the punctured-PRF sums, the proof's and VOLE+'s
+/// derandomizations.
+pub struct Msg3 {
+    pub pprf: Vec<[Block; 2]>,
+    pub zk_derand: Vec<Vec<Fe>>,
+    pub vp_derand: Vec<Vec<Fe>>,
+}
+/// Message 4, client: challenge seeds for the commitment check and VOLE+.
+pub struct Msg4 {
+    pub zk_seed: [u8; 32],
+    pub gamma_seed: [u8; 32],
+}
+/// Message 5, server: check values.
+pub struct Msg5 {
+    pub zk_checks: Vec<Fe>,
+    pub vp_checks: Vec<Fe>,
+}
+/// Message 6, client: the only message that depends on the input.
+pub struct Msg6 {
+    pub lambda_seed: [u8; 32],
+    pub delta_prime: Fe,
+}
+/// Message 7, server: VOLE+'s `u'`, `v'`, and the key commitment `e`.
+pub struct Msg7 {
+    pub u: Vec<Fe>,
+    pub v: Vec<Fe>,
+    pub e: Vec<u8>,
+}
+/// Message 8, client: the seed of the proof's linear combination.
+pub struct Msg8 {
+    pub seed: [u8; 32],
+}
+/// Message 9, server: the proof.
+pub struct Msg9 {
+    pub coefs: Vec<Fe>,
+}
+
+const COL_LEN: usize = (EXT_OTS + 128 + 64) / 8;
+
+impl Msg1 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::LEG_MSG1).bytes(&self.sid).var(&self.base.to_bytes()).finish()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Msg1> {
+        let mut r = Reader::new(b, tag::LEG_MSG1)?;
+        let sid = r.array()?;
+        let base = ot::Request::from_bytes(r.var()?)?;
+        r.end()?;
+        Some(Msg1 { sid, base })
+    }
+}
+
+impl Msg2 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::LEG_MSG2);
+        w.var(&self.base.to_bytes());
+        for c in &self.ext.u {
+            w.bytes(c);
+        }
+        w.bytes(&self.ext.x.to_le_bytes()).bytes(&self.ext.t.to_le_bytes());
+        w.finish()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Msg2> {
+        let mut r = Reader::new(b, tag::LEG_MSG2)?;
+        let base = ot::Response::from_bytes(r.var()?)?;
+        let mut u = Vec::with_capacity(ggm::BASE_OTS);
+        for _ in 0..ggm::BASE_OTS {
+            u.push(r.take(COL_LEN)?.to_vec());
+        }
+        let x = u128::from_le_bytes(r.array()?);
+        let t = u128::from_le_bytes(r.array()?);
+        r.end()?;
+        Some(Msg2 { base, ext: ggm::ExtMessage { u, x, t } })
+    }
+}
+
+impl Msg3 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::LEG_MSG3);
+        for p in &self.pprf {
+            w.bytes(&p[0]).bytes(&p[1]);
+        }
+        for d in self.zk_derand.iter().chain(self.vp_derand.iter()) {
+            put_fes(&mut w, d);
+        }
+        w.finish()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Msg3> {
+        let mut r = Reader::new(b, tag::LEG_MSG3)?;
+        let mut pprf = Vec::with_capacity(EXT_OTS);
+        for _ in 0..EXT_OTS {
+            pprf.push([r.array()?, r.array()?]);
+        }
+        let mut zk_derand = Vec::with_capacity(qs::K);
+        for _ in 0..qs::K {
+            zk_derand.push(get_fes(&mut r, qs::LEN)?);
+        }
+        let mut vp_derand = Vec::with_capacity(vp::K - 1);
+        for _ in 0..vp::K - 1 {
+            vp_derand.push(get_fes(&mut r, LEVAL + 1)?);
+        }
+        r.end()?;
+        Some(Msg3 { pprf, zk_derand, vp_derand })
+    }
+}
+
+impl Msg4 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::LEG_MSG4).bytes(&self.zk_seed).bytes(&self.gamma_seed).finish()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Msg4> {
+        let mut r = Reader::new(b, tag::LEG_MSG4)?;
+        let m = Msg4 { zk_seed: r.array()?, gamma_seed: r.array()? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Msg5 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::LEG_MSG5);
+        put_fes(&mut w, &self.zk_checks);
+        put_fes(&mut w, &self.vp_checks);
+        w.finish()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Msg5> {
+        let mut r = Reader::new(b, tag::LEG_MSG5)?;
+        let zk_checks = get_fes(&mut r, qs::K + 1)?;
+        let vp_checks = get_fes(&mut r, vp::K + 1)?;
+        r.end()?;
+        Some(Msg5 { zk_checks, vp_checks })
+    }
+}
+
+impl Msg6 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::LEG_MSG6).bytes(&self.lambda_seed).bytes(&self.delta_prime.to_bytes()).finish()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Msg6> {
+        let mut r = Reader::new(b, tag::LEG_MSG6)?;
+        let lambda_seed = r.array()?;
+        let delta_prime = get_fe(&mut r)?;
+        r.end()?;
+        Some(Msg6 { lambda_seed, delta_prime })
+    }
+}
+
+impl Msg7 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::LEG_MSG7);
+        put_fes(&mut w, &self.u);
+        put_fes(&mut w, &self.v);
+        w.bytes(&self.e);
+        w.finish()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Msg7> {
+        let mut r = Reader::new(b, tag::LEG_MSG7)?;
+        let u = get_fes(&mut r, LEVAL + 1)?;
+        let v = get_fes(&mut r, LEVAL + 1)?;
+        let e = r.take(LCOM)?.to_vec();
+        r.end()?;
+        Some(Msg7 { u, v, e })
+    }
+}
+
+impl Msg8 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Writer::new(tag::LEG_MSG8).bytes(&self.seed).finish()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Msg8> {
+        let mut r = Reader::new(b, tag::LEG_MSG8)?;
+        let m = Msg8 { seed: r.array()? };
+        r.end()?;
+        Some(m)
+    }
+}
+
+impl Msg9 {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new(tag::LEG_MSG9);
+        put_fes(&mut w, &self.coefs);
+        w.finish()
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Msg9> {
+        let mut r = Reader::new(b, tag::LEG_MSG9)?;
+        let coefs = get_fes(&mut r, 5)?;
+        r.end()?;
+        Some(Msg9 { coefs })
+    }
+}
+
+/// The server's state across its five messages. Fields are visible to the
+/// crate so that tests can play a cheating server.
+#[derive(Clone)]
+pub struct ServerState {
+    pub(crate) off: Vec<Fe>,
+    pub(crate) k: Fe,
+    pub(crate) u: Vec<Fe>,
+    pub(crate) v: Vec<Fe>,
+    pub(crate) ru: Fe,
+    pub(crate) rv: Fe,
+    pub(crate) e: Vec<u8>,
+    pub(crate) witness: Option<Vec<Fe>>,
+    pub(crate) vp_ui: Vec<Vec<Fe>>,
+    pub(crate) vp_vi: Vec<Vec<Fe>>,
+    pub(crate) zk_ui: Vec<Vec<Fe>>,
+    prover: Option<qs::Prover>,
+    gamma: Vec<Fe>,
+}
+
+impl Drop for ServerState {
+    fn drop(&mut self) {
+        crate::zeroize::wipe(&mut self.k.0);
+        for x in self.u.iter_mut().chain(self.v.iter_mut()) {
+            crate::zeroize::wipe(&mut x.0);
+        }
+        crate::zeroize::wipe(&mut self.ru.0);
+        crate::zeroize::wipe(&mut self.rv.0);
+    }
+}
+
+/// The client's state across its five messages.
+#[derive(Clone)]
+pub struct ClientState {
+    off: Vec<Fe>,
+    ext: Option<ggm::ExtReceiverOutput>,
+    zk_oi: Vec<Vec<Fe>>,
+    zk_hi: Vec<Fe>,
+    vp_oi: Vec<Vec<Fe>>,
+    vp_hi: Vec<Fe>,
+    verifier: Option<qs::Verifier>,
+    zk_seed: [u8; 32],
+    gamma: Vec<Fe>,
+    cv1: Fe,
+    lambda: Vec<Fe>,
+    h: Fe,
+    x: Vec<u8>,
+    o: Vec<Fe>,
+    cu: Fe,
+    cv: Fe,
+    e: Vec<u8>,
+    lin_seed: [u8; 32],
+}
+
+impl Drop for ClientState {
+    fn drop(&mut self) {
+        crate::zeroize::wipe(&mut self.h.0);
+        crate::zeroize::wipe(&mut self.x);
+        crate::zeroize::wipe(&mut self.zk_hi);
+        crate::zeroize::wipe(&mut self.vp_hi);
+        for x in self.o.iter_mut() {
+            crate::zeroize::wipe(&mut x.0);
+        }
+    }
+}
+
+/// The server's OT-extension state between messages 1 and 3.
+pub struct ServerOt(ggm::ExtSenderState);
+
+/// Message 1: the server draws its masks and the session, and starts the
+/// base OTs.
+pub fn server_start(key: &Key) -> (ServerState, ServerOt, Msg1) {
+    let off = offsets();
+    let k = key.k;
+    let mut a = Vec::with_capacity(LEVAL);
+    for _ in 0..LEVAL {
+        // a_i must be nonzero; a zero is drawn with probability 2^-250.
+        let mut x = Fe::random();
+        while x.is_zero() == 1 {
+            x = Fe::random();
+        }
+        a.push(x);
+    }
+    let a2: Vec<Fe> = a.iter().map(|x| x.square()).collect();
+    let mut v = Vec::with_capacity(LEVAL);
+    let mut u = Vec::with_capacity(LEVAL);
+    for i in 0..LEVAL {
+        let vi = if i == 0 { a2[0] } else { a2[i].mul(&a2[i - 1]) };
+        u.push(k.add(&off[i]).mul(&vi));
+        v.push(vi);
+    }
+    let ru = Fe::random();
+    let rv = Fe::random();
+    let mut e = Vec::with_capacity(LCOM);
+    let mut s = Vec::with_capacity(LCOM);
+    for i in 0..LCOM {
+        let (ei, si) = k.add(&off[LEVAL + i]).legendre_with_s();
+        e.push(ei);
+        s.push(si);
+    }
+    let witness = qs::witness(&k, &a, &s, &ru, &rv);
+    for x in a.iter_mut().chain(s.iter_mut()) {
+        crate::zeroize::wipe(&mut x.0);
+    }
+    let sid: [u8; 32] = rng::bytes();
+    let (ext, base) = ggm::sender_start(&sid);
+    let st = ServerState {
+        off,
+        k,
+        u,
+        v,
+        ru,
+        rv,
+        e,
+        witness: Some(witness),
+        vp_ui: Vec::new(),
+        vp_vi: Vec::new(),
+        zk_ui: Vec::new(),
+        prover: None,
+        gamma: Vec::new(),
+    };
+    (st, ServerOt(ext), Msg1 { sid, base })
+}
+
+/// Message 2: the client answers the base OTs and extends them.
+pub fn client_respond(m1: &Msg1) -> Option<(ClientState, Msg2)> {
+    let (out, base, ext) = ggm::receiver_respond(&m1.sid, &m1.base, EXT_OTS)?;
+    let st = ClientState {
+        off: offsets(),
+        ext: Some(out),
+        zk_oi: Vec::new(),
+        zk_hi: Vec::new(),
+        vp_oi: Vec::new(),
+        vp_hi: Vec::new(),
+        verifier: None,
+        zk_seed: [0; 32],
+        gamma: Vec::new(),
+        cv1: Fe::zero(),
+        lambda: Vec::new(),
+        h: Fe::zero(),
+        x: Vec::new(),
+        o: Vec::new(),
+        cu: Fe::zero(),
+        cv: Fe::zero(),
+        e: Vec::new(),
+        lin_seed: [0; 32],
+    };
+    Some((st, Msg2 { base, ext }))
+}
+
+/// Message 3: the server checks the extension, builds the GGM trees and
+/// small-set VOLEs, commits to its witness and derandomizes VOLE+.
+/// `None` if the client cheated in the OT extension.
+pub fn server_commit(st: &mut ServerState, ot: ServerOt, m2: &Msg2) -> Option<Msg3> {
+    let ots = ggm::sender_finish(ot.0, &m2.base, &m2.ext, EXT_OTS)?;
+    let (leaves, pprf) = ggm::send(TREES, &ots);
+    let mut zk_vi = Vec::with_capacity(qs::K);
+    for t in 0..qs::K {
+        let (u, v) = softspoken::sender(&leaves[t * ggm::LEAVES..(t + 1) * ggm::LEAVES], qs::LEN);
+        st.zk_ui.push(u);
+        zk_vi.push(v);
+    }
+    for t in qs::K..TREES {
+        let (u, v) = softspoken::sender(&leaves[t * ggm::LEAVES..(t + 1) * ggm::LEAVES], LEVAL + 1);
+        st.vp_ui.push(u);
+        st.vp_vi.push(v);
+    }
+    let (prover, zk_derand) = qs::commit(st.witness.take()?, &st.zk_ui, &zk_vi);
+    st.prover = Some(prover);
+    let vp_derand = vp::derandomize(&st.vp_vi);
+    Some(Msg3 { pprf, zk_derand, vp_derand })
+}
+
+/// Message 4: the client derives its small-set VOLEs and draws the check
+/// challenges.
+pub fn client_challenge(st: &mut ClientState, m3: &Msg3) -> Option<Msg4> {
+    let ext = st.ext.take()?;
+    if m3.pprf.len() != EXT_OTS || m3.zk_derand.len() != qs::K || m3.vp_derand.len() != vp::K - 1 {
+        return None;
+    }
+    let (leaves, points) = ggm::receive(TREES, &ext.choices, &ext.msgs, &m3.pprf);
+    for t in 0..TREES {
+        let len = if t < qs::K { qs::LEN } else { LEVAL + 1 };
+        let (o, h) = softspoken::receiver(&leaves[t * ggm::LEAVES..(t + 1) * ggm::LEAVES], points[t], len);
+        if t < qs::K {
+            st.zk_oi.push(o);
+            st.zk_hi.push(h);
+        } else {
+            st.vp_oi.push(o);
+            st.vp_hi.push(h);
+        }
+    }
+    st.verifier = Some(qs::receive_commitment(&mut st.zk_oi, &st.zk_hi, &m3.zk_derand));
+    vp::apply_derandomization(&mut st.vp_oi, &st.vp_hi, &m3.vp_derand);
+    st.zk_seed = rng::bytes();
+    let gamma_seed: [u8; 32] = rng::bytes();
+    st.gamma = vp::gamma(&gamma_seed, LEVAL);
+    Some(Msg4 { zk_seed: st.zk_seed, gamma_seed })
+}
+
+/// Message 5: the server's check values.
+pub fn server_checks(st: &mut ServerState, m4: &Msg4) -> Option<Msg5> {
+    let prover = st.prover.as_ref()?;
+    st.gamma = vp::gamma(&m4.gamma_seed, LEVAL);
+    let zk_checks = qs::check_values(prover, &st.zk_ui, &m4.zk_seed);
+    let vp_checks = vp::check_values(&st.vp_ui, &st.vp_vi[0], &st.gamma);
+    Some(Msg5 { zk_checks, vp_checks })
+}
+
+/// Message 6: the client checks both commitments and sends its input,
+/// masked. `None` (abort) if a check fails. Computes H1, the slow hash.
+pub fn client_input(st: &mut ClientState, m5: &Msg5, x: &[u8]) -> Option<Msg6> {
+    client_input_hashed(st, m5, x, h1(x))
+}
+
+/// `client_input` with `h = H1(x)` computed beforehand, for example while
+/// the first messages are in flight. A client may also pick any `h`; it
+/// then gets `f_LSeq(h, K)` (hashed with x), which is all an OPRF gives.
+pub fn client_input_hashed(st: &mut ClientState, m5: &Msg5, x: &[u8], h: Fe) -> Option<Msg6> {
+    let zk_ok = qs::verify_check_values(&st.zk_oi, &st.zk_hi, &st.zk_seed, &m5.zk_checks);
+    let vp_ok = vp::verify_checks(&st.vp_oi, &st.vp_hi, &st.gamma, &m5.vp_checks);
+    if !(zk_ok & vp_ok) {
+        return None;
+    }
+    st.cv1 = m5.vp_checks[vp::K];
+    st.h = h;
+    st.x = x.to_vec();
+    let lambda_seed: [u8; 32] = rng::bytes();
+    st.lambda = vp::lambda(&lambda_seed);
+    let delta_prime = vp::delta_prime(&st.h, &st.vp_hi, &st.lambda);
+    Some(Msg6 { lambda_seed, delta_prime })
+}
+
+/// Message 7: VOLE+'s response, and `e`.
+pub fn server_respond(st: &mut ServerState, m6: &Msg6) -> Msg7 {
+    let lambda = vp::lambda(&m6.lambda_seed);
+    let (u, v) = vp::respond(&st.u, &st.v, &st.ru, &st.rv, &st.vp_ui, &st.vp_vi[0], &lambda, &m6.delta_prime);
+    Msg7 { u, v, e: st.e.clone() }
+}
+
+/// Message 8: the client computes `o` and challenges the proof.
+pub fn client_receive(st: &mut ClientState, m7: &Msg7) -> Msg8 {
+    let (o, cu, cv) = vp::output(&st.h, &st.vp_oi, &st.lambda, &m7.u, &m7.v, &st.gamma, &st.cv1);
+    st.o = o;
+    st.cu = cu;
+    st.cv = cv;
+    st.e = m7.e.clone();
+    st.lin_seed = rng::bytes();
+    Msg8 { seed: st.lin_seed }
+}
+
+/// Message 9: the proof.
+pub fn server_prove(st: &ServerState, m8: &Msg8) -> Option<Msg9> {
+    Some(Msg9 { coefs: qs::prove(st.prover.as_ref()?, &st.gamma, &st.off, &m8.seed) })
+}
+
+/// The client's output, or `None` (abort) if the proof fails, or on the
+/// two corner cases of Fig. 6: two zero entries of `o` (a server that set
+/// some `a_i = 0`), or a zero symbol in `e` that does not come from a
+/// legitimate `K = -l_i`.
+pub fn client_finish(st: ClientState, m9: &Msg9) -> Option<[u8; OUTPUT_LEN]> {
+    let verifier = st.verifier.as_ref()?;
+    if !qs::verify(verifier, &st.gamma, &st.off, &st.lin_seed, &st.e, &st.cu, &st.cv, &m9.coefs) {
+        return None;
+    }
+    let mut zeros = 0u32;
+    let mut sym = st.e.clone();
+    for i in 0..LEVAL {
+        zeros += st.o[i].is_zero() as u32;
+        sym.push(st.o[i].legendre());
+    }
+    if zeros >= 2 {
+        return None;
+    }
+    for i in 0..LCOM {
+        // e_i = 0 means K = -l_i; then f_LSeq(h, -l_i) must be what we got,
+        // or the server hid a symbol behind s_i = 0.
+        if st.e[i] == 0 && f_lseq(&st.off, &st.h, &st.off[LEVAL + i].neg()) != sym {
+            return None;
+        }
+    }
+    let out = h2(&sym, &st.x);
+    crate::zeroize::wipe(&mut sym);
+    Some(out)
+}
+
+/// Wire sizes of the nine messages.
+pub type Sizes = [usize; 9];
+
+/// All nine messages in memory, through their encodings, both roles played
+/// here. Returns the client's output (`None` on abort) and the sizes.
+pub fn run_local(key: &Key, x: &[u8]) -> (Option<[u8; OUTPUT_LEN]>, Sizes) {
+    let mut sz = [0usize; 9];
+    let (mut ss, sot, m1) = server_start(key);
+    let b1 = m1.to_bytes();
+    sz[0] = b1.len();
+    let Some((mut cs, m2)) = client_respond(&Msg1::from_bytes(&b1).unwrap()) else { return (None, sz) };
+    let b2 = m2.to_bytes();
+    sz[1] = b2.len();
+    let Some(m3) = server_commit(&mut ss, sot, &Msg2::from_bytes(&b2).unwrap()) else { return (None, sz) };
+    let b3 = m3.to_bytes();
+    sz[2] = b3.len();
+    let Some(m4) = client_challenge(&mut cs, &Msg3::from_bytes(&b3).unwrap()) else { return (None, sz) };
+    let b4 = m4.to_bytes();
+    sz[3] = b4.len();
+    let Some(m5) = server_checks(&mut ss, &Msg4::from_bytes(&b4).unwrap()) else { return (None, sz) };
+    let b5 = m5.to_bytes();
+    sz[4] = b5.len();
+    let Some(m6) = client_input(&mut cs, &Msg5::from_bytes(&b5).unwrap(), x) else { return (None, sz) };
+    let b6 = m6.to_bytes();
+    sz[5] = b6.len();
+    let m7 = server_respond(&mut ss, &Msg6::from_bytes(&b6).unwrap());
+    let b7 = m7.to_bytes();
+    sz[6] = b7.len();
+    let m8 = client_receive(&mut cs, &Msg7::from_bytes(&b7).unwrap());
+    let b8 = m8.to_bytes();
+    sz[7] = b8.len();
+    let Some(m9) = server_prove(&ss, &Msg8::from_bytes(&b8).unwrap()) else { return (None, sz) };
+    let b9 = m9.to_bytes();
+    sz[8] = b9.len();
+    (client_finish(cs, &Msg9::from_bytes(&b9).unwrap()), sz)
+}

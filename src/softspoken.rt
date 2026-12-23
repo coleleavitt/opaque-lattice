@@ -1,0 +1,73 @@
+//! Small-set VOLE over F_p from a punctured PRF: Fig. 3 of the FAEST paper
+//! (Baum et al., "Publicly Verifiable Zero-Knowledge and Post-Quantum
+//! Signatures From VOLE-in-the-Head", eprint 2023/996), the "subset VOLE"
+//! of SoftSpokenOT (Roy, eprint 2022/192) that the Legendre OPRF uses.
+//!
+//! The sender knows all `N = ggm::LEAVES` leaves `t_i` and expands each to a
+//! vector `r_i` of `len` field elements. It sets `u = sum_i i r_i` and
+//! `v = -sum_i r_i`. The receiver knows every leaf but the one at its point
+//! `delta` and computes `o = sum_{i != delta} (i - delta) r_i = u + delta v`.
+//! So `delta` lies in the small set {0, ..., N-1}.
+//!
+//! Each `r_i` is read as 256-bit integers from SHAKE128 of its leaf and the
+//! sums are kept as integers until the end, as the reference implementation
+//! does with its AVX2 lanes; both parties reduce the same integers.
+
+use crate::fp25519::Fe;
+use crate::ggm::{Block, LEAVES};
+use crate::keccak;
+
+/// The integer sums `sum_i w_i r_i` for weights `w`, per entry eight 32-bit
+/// limbs accumulated in u64 (at most 256 * 255 * 2^32 < 2^48).
+fn accumulate(leaves: &[Block], weights: &[u64; LEAVES], len: usize) -> (Vec<[u64; 8]>, Vec<[u64; 8]>) {
+    let mut wsum = vec![[0u64; 8]; len];
+    let mut plain = vec![[0u64; 8]; len];
+    let mut buf = vec![0u8; 32 * len];
+    for i in 0..LEAVES {
+        let mut s = keccak::Sponge::shake128();
+        s.absorb(b"opaque-lattice/ssvole/v1");
+        s.absorb(&leaves[i]);
+        s.squeeze(&mut buf);
+        let w = weights[i];
+        // Mask: the receiver gives the punctured leaf weight 0 and mask 0.
+        let m = (w >> 32) & 1;
+        let wi = w & 0xffff_ffff;
+        for e in 0..len {
+            for k in 0..8 {
+                let o = 32 * e + 4 * k;
+                let limb = buf[o] as u64 | (buf[o + 1] as u64) << 8 | (buf[o + 2] as u64) << 16 | (buf[o + 3] as u64) << 24;
+                wsum[e][k] += wi * limb;
+                plain[e][k] += m * limb;
+            }
+        }
+    }
+    crate::zeroize::wipe(&mut buf);
+    (wsum, plain)
+}
+
+/// The sender's `(u, v)` from one tree's leaves.
+pub fn sender(leaves: &[Block], len: usize) -> (Vec<Fe>, Vec<Fe>) {
+    let mut weights = [0u64; LEAVES];
+    for i in 0..LEAVES {
+        weights[i] = (1 << 32) | i as u64;
+    }
+    let (ws, ps) = accumulate(leaves, &weights, len);
+    let u = ws.iter().map(Fe::from_u32_accumulators).collect();
+    let v = ps.iter().map(|a| Fe::from_u32_accumulators(a).neg()).collect();
+    (u, v)
+}
+
+/// The receiver's `(o, delta)` from one tree's leaves (the punctured one
+/// arbitrary) and its point. No branch or index depends on the point.
+pub fn receiver(leaves: &[Block], point: usize, len: usize) -> (Vec<Fe>, Fe) {
+    let mut weights = [0u64; LEAVES];
+    for i in 0..LEAVES {
+        let d = (i ^ point) as u64;
+        let known = (d | d.wrapping_neg()) >> 63;
+        weights[i] = (known << 32) | (known * i as u64);
+    }
+    let (ws, ps) = accumulate(leaves, &weights, len);
+    let delta = Fe::from_u64(point as u64);
+    let o = (0..len).map(|e| Fe::from_u32_accumulators(&ws[e]).sub(&Fe::from_u32_accumulators(&ps[e]).mul(&delta))).collect();
+    (o, delta)
+}

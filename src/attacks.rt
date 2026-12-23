@@ -60,14 +60,14 @@ pub fn original_login_bypass(setup: &opaque::ServerSetup, record: &opaque::Regis
     let Some((server_state, ke2)) = opaque::login_respond(setup, record, credential_id, &ke1, opaque::Identities::default()) else {
         return false;
     };
-    let ss_e = mlkem::decaps(&eph_dk, &ke2.ct_ephemeral);
-    let th = opaque::transcript(&setup.public_key, &record.client_public_key, opaque::Identities::default(), &ke1.oprf.digest(), &ke1.client_nonce, &eph_ek, &ke2.oprf.digest(), &ke2.masking_nonce, &ke2.masked_response, &ke2.server_nonce, &ke2.ct_ephemeral, &ke2.ct_static);
+    let ss_e = mlkem::decaps(&eph_dk, &ke2.auth.ct_ephemeral);
+    let th = opaque::transcript(&setup.public_key, &record.client_public_key, opaque::Identities::default(), &ke1.oprf.digest(), &ke1.client_nonce, &eph_ek, &ke2.oprf.digest(), &ke2.auth.masking_nonce, &ke2.auth.masked_response, &ke2.auth.server_nonce, &ke2.auth.ct_ephemeral, &ke2.auth.ct_static);
     // The attacker cannot decapsulate `ct_static`; its best guess is the
     // implicit-rejection value under its own key.
-    let ss_s = mlkem::decaps(&eph_dk, &ke2.ct_static);
+    let ss_s = mlkem::decaps(&eph_dk, &ke2.auth.ct_static);
     let keys = opaque::derive_keys(&ss_e, &ss_s, &th);
     let mut input = th.to_vec();
-    input.extend_from_slice(&ke2.server_mac);
+    input.extend_from_slice(&ke2.auth.server_mac);
     let ke3 = opaque::KE3 { client_mac: hmac::hmac_sha512(&keys.client_mac, &input) };
     opaque::login_finish_server(server_state, &ke3).is_some()
 }

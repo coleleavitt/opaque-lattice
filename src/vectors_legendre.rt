@@ -9,7 +9,11 @@
 //! asks for public random offsets, "e.g. by hashing a fixed string"); H2 is
 //! BLAKE2b-512 instead of BLAKE2b-256, for a 64-byte output. H1 (BLAKE2b-256
 //! iterated 2^16 times with the counter XORed into the first two bytes) and
-//! f_LSeq are exactly the reference's.
+//! f_LSeq are exactly the reference's. H1 and the Legendre symbols (with the
+//! witness s, x s^2 = E(e)) were also checked against the reference's own
+//! C++ (`field25519/fe25519.cpp`, with libsodium's BLAKE2b standing in for
+//! cryptoTools' wrapper of the same function); that harness is not part of
+//! this repository either.
 
 /// (a, b, a + b, a - b, a * b, 1 / a, Legendre(a)); a and b are raw
 /// encodings (top bit ignored), results canonical.

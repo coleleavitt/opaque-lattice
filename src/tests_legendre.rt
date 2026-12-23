@@ -1,0 +1,325 @@
+use crate::fp25519::{self, Fe};
+use crate::{ggm, hex, keccak, legendre_oprf as lo, softspoken, vectors_legendre as v, vole_plus};
+
+fn fe_hex(s: &str) -> Fe {
+    Fe::from_bytes(&hex::decode(s).try_into().unwrap())
+}
+
+pub fn run(check: &mut dyn FnMut(&str, bool)) {
+    let mut ok = true;
+    for (a, b, sum, diff, prod, inv, leg) in v::FIELD.iter() {
+        let (a, b) = (fe_hex(a), fe_hex(b));
+        ok &= hex::encode(&a.add(&b).to_bytes()) == *sum;
+        ok &= hex::encode(&a.sub(&b).to_bytes()) == *diff;
+        ok &= hex::encode(&a.mul(&b).to_bytes()) == *prod;
+        ok &= hex::encode(&a.invert().to_bytes()) == *inv;
+        ok &= a.legendre() == *leg;
+    }
+    check("fp25519 add, sub, mul, invert and Legendre match the vectors", ok);
+
+    let mut ok = true;
+    let mut seen = [false; 3];
+    for i in 0..40u64 {
+        let x = if i == 0 { Fe::zero() } else { Fe::random() };
+        let (e, s) = x.legendre_with_s();
+        ok &= x.mul(&s.square()).ct_eq(&fp25519::encode_symbol(e)) == 1;
+        seen[match e { 0 => 0, 1 => 1, _ => 2 }] = true;
+    }
+    check("fp25519 x * s^2 = E(Legendre(x)) for 0, squares and non-squares", ok && seen == [true; 3]);
+
+    let off = lo::offsets();
+    let mut ok = off.len() == lo::LEVAL + lo::LCOM;
+    for (i, h) in v::OFFSETS.iter() {
+        ok &= hex::encode(&off[*i].to_bytes()) == *h;
+    }
+    check("legendre offsets match the vectors", ok);
+    check("legendre H1 matches the vectors", hex::encode(&lo::h1(b"").to_bytes()) == v::H1_EMPTY && hex::encode(&lo::h1(b"hunter2").to_bytes()) == v::H1_HUNTER2);
+
+    let mut seed = [0u8; 64];
+    for i in 0..64 {
+        seed[i] = i as u8;
+    }
+    let key = lo::derive_key(&seed, b"alice");
+    check("legendre derive_key matches the vectors", hex::encode(&key.k.to_bytes()) == v::KEY_ALICE);
+    check("legendre fpub matches the vectors", hex::encode(&keccak::sha3_256(&lo::fpub(&key))) == v::FPUB_ALICE_SHA3);
+    check("legendre PRF in the clear matches the vectors", hex::encode(&lo::eval(&key, b"hunter2")) == v::EVAL_ALICE_HUNTER2);
+
+    // OT extension, punctured PRF and small-set VOLE.
+    let sid: [u8; 32] = crate::rng::bytes();
+    let trees = 3;
+    let m = trees * ggm::DEPTH;
+    let (sst, req) = ggm::sender_start(&sid);
+    let (rout, resp, ext) = ggm::receiver_respond(&sid, &req, m).unwrap();
+    let sots = ggm::sender_finish(sst, &resp, &ext, m).unwrap();
+    let mut ok = true;
+    for i in 0..m {
+        ok &= rout.msgs[i] == sots[i][rout.choices[i] as usize] && sots[i][0] != sots[i][1];
+    }
+    check("KOS random OT extension: the receiver gets the message of its choice", ok);
+    let (sst, req) = ggm::sender_start(&sid);
+    let (_, resp, mut ext) = ggm::receiver_respond(&sid, &req, m).unwrap();
+    ext.u[5][2] ^= 1;
+    check("KOS: a receiver that flips one column bit fails the check", ggm::sender_finish(sst, &resp, &ext, m).is_none());
+
+    let (sleaves, msg) = ggm::send(trees, &sots);
+    let ropts: Vec<ggm::Block> = rout.msgs.clone();
+    let (rleaves, points) = ggm::receive(trees, &rout.choices, &ropts, &msg);
+    let mut ok = true;
+    for tr in 0..trees {
+        for i in 0..ggm::LEAVES {
+            let same = sleaves[tr * ggm::LEAVES + i] == rleaves[tr * ggm::LEAVES + i];
+            ok &= if i == points[tr] { !same } else { same };
+        }
+    }
+    check("punctured PRF: the receiver has every leaf but its point", ok);
+
+    let (u, vv) = softspoken::sender(&sleaves[..ggm::LEAVES], 5);
+    let (o, delta) = softspoken::receiver(&rleaves[..ggm::LEAVES], points[0], 5);
+    let mut ok = true;
+    for e in 0..5 {
+        ok &= o[e].ct_eq(&u[e].add(&delta.mul(&vv[e]))) == 1;
+    }
+    check("small-set VOLE: o = u + delta v", ok);
+
+    // The whole protocol.
+    let key = lo::Key::generate();
+    let t0 = std::time::Instant::now();
+    let (out, sz) = lo::run_local(&key, b"hunter2");
+    let ms = t0.elapsed().as_millis();
+    check("legendre OPRF: 9-message protocol output equals the PRF in the clear", out == Some(lo::eval(&key, b"hunter2")));
+    let total: usize = sz.iter().sum();
+    println!("     legendre OPRF wire bytes per message: {:?}, total {} ({} ms, both parties, includes 2 H1)", sz, total, ms);
+
+    // One honest run up to message 5, through the encodings. The cheating
+    // servers below continue clones of it.
+    let pw = [&b"hunter2"[..], &b"correct horse"[..]];
+    let hs = [lo::h1(pw[0]), lo::h1(pw[1])];
+    let (mut ss, sot, m1) = lo::server_start(&key);
+    let b1 = m1.to_bytes();
+    let (cs2, m2) = lo::client_respond(&lo::Msg1::from_bytes(&b1).unwrap()).unwrap();
+    let b2 = m2.to_bytes();
+    let m3 = lo::server_commit(&mut ss, sot, &lo::Msg2::from_bytes(&b2).unwrap()).unwrap();
+    let b3 = m3.to_bytes();
+    let ss3 = ss.clone();
+    let mut cs = cs2.clone();
+    let m4 = lo::client_challenge(&mut cs, &lo::Msg3::from_bytes(&b3).unwrap()).unwrap();
+    let m5 = lo::server_checks(&mut ss, &m4).unwrap();
+
+    // A cheating server, after the client's input. Each cheat must make the
+    // client abort for both passwords: an abort that depended on the
+    // password would leak it.
+    let off = lo::offsets();
+    for cheat in [Cheat::OtherKey, Cheat::OtherKeyAndCommitment, Cheat::U, Cheat::V, Cheat::E, Cheat::ProofCoef] {
+        let mut aborts = 0;
+        for p in 0..2 {
+            aborts += finish(&ss, &cs, &m5, pw[p], hs[p], cheat).is_none() as u32;
+        }
+        check(&format!("legendre OPRF: client aborts on a server that cheats with {:?}, for either password", cheat), aborts == 2);
+    }
+    check("legendre OPRF: the same run, honest, gives the PRF for both passwords", (0..2).all(|p| finish(&ss, &cs, &m5, pw[p], hs[p], Cheat::Nothing) == Some(lo::eval(&key, pw[p]))));
+
+    // A cheating server before the input: the client aborts in its checks,
+    // before the password is used at all.
+    //
+    // Adding d to one derandomization entry of instance i adds h_i d to the
+    // client's o_i. The check misses that exactly when the client's point h_i
+    // is 0, so with probability 1/256 (up to a 2^-255 chance in gamma), and
+    // the server then learns h_i = 0. This is the selective failure that
+    // Theorem 2 of the paper allows for, and k = 48 pays for it. So the test
+    // corrupts eight instances, each with its own d: that is missed only if
+    // all eight points are 0, with probability 2^-64.
+    for cheat in [Cheat::VoleDerand, Cheat::ProofDerand, Cheat::Pprf] {
+        let mut m3c = lo::Msg3::from_bytes(&b3).unwrap();
+        match cheat {
+            Cheat::VoleDerand => {
+                for i in 0..8 {
+                    m3c.vp_derand[i][0] = m3c.vp_derand[i][0].add(&Fe::from_u64(i as u64 + 1));
+                }
+            }
+            Cheat::ProofDerand => {
+                for i in 0..8 {
+                    m3c.zk_derand[i][5] = m3c.zk_derand[i][5].add(&Fe::from_u64(i as u64 + 1));
+                }
+            }
+            _ => {
+                // Both sides of one level, so the client uses a corrupted sum
+                // whatever its choice bit.
+                m3c.pprf[17][0][0] ^= 1;
+                m3c.pprf[17][1][0] ^= 1;
+            }
+        }
+        let mut c = cs2.clone();
+        let mut s = ss3.clone();
+        let m4c = lo::client_challenge(&mut c, &m3c).unwrap();
+        let m5c = lo::server_checks(&mut s, &m4c).unwrap();
+        let aborts = (0..2).filter(|&p| lo::client_input_hashed(&mut c.clone(), &m5c, pw[p], hs[p]).is_none()).count();
+        check(&format!("legendre OPRF: client aborts before using its input on a server that cheats with {:?}", cheat), aborts == 2);
+    }
+
+    // Selective failure on VOLE+: a server that corrupts the derandomization
+    // of one instance and fixes the check value for a guess g of h_i passes
+    // for exactly one g of 256, so it learns h_i with probability 1/256 per
+    // instance, the leakage Theorem 2 allows for.
+    let len = 6;
+    let mut ui = Vec::new();
+    let mut vi = Vec::new();
+    let mut oi = Vec::new();
+    let mut hi = Vec::new();
+    for i in 0..2 {
+        let u: Vec<Fe> = (0..len).map(|_| Fe::random()).collect();
+        let w: Vec<Fe> = (0..len).map(|_| Fe::random()).collect();
+        let h = Fe::from_u64(37 + 100 * i as u64);
+        oi.push((0..len).map(|j| u[j].add(&h.mul(&w[j]))).collect::<Vec<Fe>>());
+        ui.push(u);
+        vi.push(w);
+        hi.push(h);
+    }
+    let mut d = vole_plus::derandomize(&vi);
+    let bump = Fe::random();
+    d[0][2] = d[0][2].add(&bump);
+    vole_plus::apply_derandomization(&mut oi, &hi, &d);
+    let gamma = vole_plus::gamma(&crate::rng::bytes(), len - 1);
+    let honest = vole_plus::check_values(&ui, &vi[0], &gamma);
+    let mut passes = Vec::new();
+    for g in 0..256u64 {
+        let mut c = honest.clone();
+        c[1] = c[1].add(&Fe::from_u64(g).mul(&gamma[2]).mul(&bump));
+        if vole_plus::verify_checks(&oi, &hi, &gamma, &c) {
+            passes.push(g);
+        }
+    }
+    check("VOLE+ selective failure: a corrupted instance passes for exactly one guess, the true h_i", passes == vec![137]);
+    check("VOLE+ checks reject a corrupted instance without a fix", !vole_plus::verify_checks(&oi, &hi, &gamma, &honest));
+
+    // A malicious client picks h directly instead of H1(x): it gets
+    // f_LSeq(h, K), hashed with x, and nothing about K beyond that.
+    let ok = [Fe::zero(), Fe::random(), key.k.neg()].iter().all(|h| finish(&ss, &cs, &m5, b"x", *h, Cheat::Nothing) == Some(lo::h2(&lo::f_lseq(&off, h, &key.k), b"x")));
+    check("legendre OPRF: a client choosing h gets exactly H2(f_LSeq(h, K), x), even for h = -K", ok);
+
+    // A client that cheats in the OT extension is refused before the server
+    // uses any OT output.
+    let (mut s, sot, m1x) = lo::server_start(&key);
+    let (_, mut m2x) = lo::client_respond(&m1x).unwrap();
+    m2x.ext.u[9][11] ^= 0x10;
+    check("legendre OPRF: server refuses a client that cheats in the OT extension", lo::server_commit(&mut s, sot, &m2x).is_none());
+
+    // Encodings.
+    let mut s = ss.clone();
+    let mut c = cs.clone();
+    let m6 = lo::client_input_hashed(&mut c, &m5, b"x", hs[0]).unwrap();
+    let m7 = lo::server_respond(&mut s, &m6);
+    let m8 = lo::client_receive(&mut c, &m7);
+    let m9 = lo::server_prove(&s, &m8).unwrap();
+    let all = [b1, b2, b3, m4.to_bytes(), m5.to_bytes(), m6.to_bytes(), m7.to_bytes(), m8.to_bytes(), m9.to_bytes()];
+    let re = [
+        lo::Msg1::from_bytes(&all[0]).map(|m| m.to_bytes()),
+        lo::Msg2::from_bytes(&all[1]).map(|m| m.to_bytes()),
+        lo::Msg3::from_bytes(&all[2]).map(|m| m.to_bytes()),
+        lo::Msg4::from_bytes(&all[3]).map(|m| m.to_bytes()),
+        lo::Msg5::from_bytes(&all[4]).map(|m| m.to_bytes()),
+        lo::Msg6::from_bytes(&all[5]).map(|m| m.to_bytes()),
+        lo::Msg7::from_bytes(&all[6]).map(|m| m.to_bytes()),
+        lo::Msg8::from_bytes(&all[7]).map(|m| m.to_bytes()),
+        lo::Msg9::from_bytes(&all[8]).map(|m| m.to_bytes()),
+    ];
+    check("legendre OPRF: all nine messages roundtrip through their encodings", (0..9).all(|i| re[i].as_ref() == Some(&all[i])));
+    let mut trailing = all[5].clone();
+    trailing.push(0);
+    let mut wrong_tag = all[5].clone();
+    wrong_tag[0] = crate::wire::tag::LEG_MSG7;
+    // p - 1 encoded, then bumped to p, which is not canonical.
+    let mut noncanon = all[5].clone();
+    noncanon[33..65].copy_from_slice(&Fe::zero().sub(&Fe::one()).to_bytes());
+    noncanon[33] = noncanon[33].wrapping_add(1);
+    check(
+        "legendre OPRF: decoding refuses trailing bytes, a wrong tag, a non-canonical field element and truncation",
+        lo::Msg6::from_bytes(&trailing).is_none()
+            && lo::Msg6::from_bytes(&wrong_tag).is_none()
+            && lo::Msg6::from_bytes(&noncanon).is_none()
+            && lo::Msg3::from_bytes(&all[2][..all[2].len() - 1]).is_none(),
+    );
+
+    // The two corner cases of Fig. 6. A server that sets some a_i = 0 makes
+    // two entries of o zero (v_i = v_{i+1} = 0) and hides two symbols; one
+    // that claims e_i = 0 with s_i = 0 satisfies (K + l_i) s_i^2 = E(0) for
+    // any K and hides that symbol. Both pass the proof, so the client must
+    // catch them itself.
+    check("legendre OPRF: client aborts on a server that sets a_5 = 0 consistently", corner(&key, true).is_none());
+    check("legendre OPRF: client aborts on a server that hides a symbol of fpub(K) behind s_3 = 0", corner(&key, false).is_none());
+    let minus_l0 = lo::Key { k: off[lo::LEVAL].neg() };
+    check("legendre OPRF: a key with K + l_0 = 0 (e_0 = 0 for real) still works", lo::run_local(&minus_l0, b"x").0 == Some(lo::eval(&minus_l0, b"x")));
+}
+
+/// A whole run with the server cheating in its witness: `zero_a` sets
+/// a_5 = 0 (and u, v to match), otherwise e_3 = 0 with s_3 = 0.
+fn corner(key: &lo::Key, zero_a: bool) -> Option<[u8; 64]> {
+    let (mut ss, sot, m1) = lo::server_start(key);
+    let mut w = ss.witness.take().unwrap();
+    if zero_a {
+        w[crate::quicksilver::POS_A + 5] = Fe::zero();
+        for i in 0..lo::LEVAL {
+            let a2 = |j: usize| w[crate::quicksilver::POS_A + j].square();
+            ss.v[i] = if i == 0 { a2(0) } else { a2(i).mul(&a2(i - 1)) };
+            ss.u[i] = key.k.add(&ss.off[i]).mul(&ss.v[i]);
+        }
+    } else {
+        ss.e[3] = 0;
+        w[crate::quicksilver::POS_S + 3] = Fe::zero();
+    }
+    ss.witness = Some(w);
+    let (mut cs, m2) = lo::client_respond(&m1)?;
+    let m3 = lo::server_commit(&mut ss, sot, &m2)?;
+    let m4 = lo::client_challenge(&mut cs, &m3)?;
+    let m5 = lo::server_checks(&mut ss, &m4)?;
+    let m6 = lo::client_input_hashed(&mut cs, &m5, b"x", Fe::from_u64(7))?;
+    let m7 = lo::server_respond(&mut ss, &m6);
+    let m8 = lo::client_receive(&mut cs, &m7);
+    let m9 = lo::server_prove(&ss, &m8)?;
+    lo::client_finish(cs, &m9)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cheat {
+    Nothing,
+    /// u computed with another key; e and the proof's witness the real key.
+    OtherKey,
+    /// Another key for u and e alike; the proof's witness the real key.
+    OtherKeyAndCommitment,
+    U,
+    V,
+    E,
+    VoleDerand,
+    ProofDerand,
+    Pprf,
+    ProofCoef,
+}
+
+/// Messages 6 to 9 on clones of the states after message 5, with the
+/// server cheating as told.
+fn finish(ss: &lo::ServerState, cs: &lo::ClientState, m5: &lo::Msg5, x: &[u8], h: Fe, cheat: Cheat) -> Option<[u8; 64]> {
+    let mut ss = ss.clone();
+    let mut cs = cs.clone();
+    if let Cheat::OtherKey | Cheat::OtherKeyAndCommitment = cheat {
+        let other = Fe::random();
+        for i in 0..lo::LEVAL {
+            ss.u[i] = other.add(&ss.off[i]).mul(&ss.v[i]);
+        }
+        if let Cheat::OtherKeyAndCommitment = cheat {
+            ss.e = (0..lo::LCOM).map(|i| other.add(&ss.off[lo::LEVAL + i]).legendre()).collect();
+        }
+    }
+    let m6 = lo::client_input_hashed(&mut cs, m5, x, h)?;
+    let mut m7 = lo::server_respond(&mut ss, &m6);
+    match cheat {
+        Cheat::U => m7.u[3] = m7.u[3].add(&Fe::one()),
+        Cheat::V => m7.v[3] = m7.v[3].add(&Fe::one()),
+        Cheat::E => m7.e[7] = if m7.e[7] == 1 { 255 } else { 1 },
+        _ => {}
+    }
+    let m8 = lo::client_receive(&mut cs, &m7);
+    let mut m9 = lo::server_prove(&ss, &m8)?;
+    if let Cheat::ProofCoef = cheat {
+        m9.coefs[0] = m9.coefs[0].add(&Fe::one());
+    }
+    lo::client_finish(cs, &m9)
+}

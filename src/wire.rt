@@ -106,4 +106,16 @@ pub mod tag {
     pub const KE3: u8 = 10;
     pub const POOL_REQUEST: u8 = 11;
     pub const POOL_RESPONSE: u8 = 12;
+    pub const LEG_MSG1: u8 = 13;
+    pub const LEG_MSG2: u8 = 14;
+    pub const LEG_MSG3: u8 = 15;
+    pub const LEG_MSG4: u8 = 16;
+    pub const LEG_MSG5: u8 = 17;
+    pub const LEG_MSG6: u8 = 18;
+    pub const LEG_MSG7: u8 = 19;
+    pub const LEG_MSG8: u8 = 20;
+    pub const LEG_MSG9: u8 = 21;
+    pub const LEG_KE1: u8 = 22;
+    pub const LEG_KE2: u8 = 23;
+    pub const LEG_REGISTRATION: u8 = 24;
 }

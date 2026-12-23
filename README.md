@@ -15,11 +15,16 @@ rattle-run --release .             # the same at -O3, with timings
 rattle-run --proved --build-only . # check the proofs: the crate gets a verdict
 ```
 
-`rattle-run` comes with Rattle's prebuilt toolchain. The proved build gets a
-verdict for the whole crate. For Rust-dialect code, that means Rattle proved
+`rattle-run` comes with Rattle's prebuilt toolchain. The sources are `.rt`
+files. `src/main.rt` puts them all in Rattle's Rust dialect
+(`#![dialect(Rust)]`), because no contracts are written yet: overflow and bad
+indexes panic instead of needing proofs. Any file can opt out with
+`#![dialect(Rattle)]` and take contracts and proofs.
+
+The proved build gets a verdict for the whole crate. For Rust-dialect code, that means Rattle proved
 there is no undefined behaviour (memory safety, no out-of-bounds access, no
 overflow UB). A dialect program can still panic, and no functional property
-is proved. The functional claims rest on the 260 tests.
+is proved. The functional claims rest on the 298 tests.
 
 This started as a Rust crate. That crate's OPRF was not oblivious: it sent
 `SHA512(password)`. Its login also accepted anyone without a password
@@ -39,14 +44,16 @@ that are **not** in this repository; see `research/README.md`.
 | `ot` | 1-of-2 OT from ML-KEM (Masny-Rindal), 1-of-N (Naor-Pinkas) | tests |
 | `aes`, `gc` | AES-256; a garbled AES-256 circuit (free-XOR, half-gates, Boyar-Peralta S-box) | FIPS 197, `aes` |
 | `gc_oprf` | **The protocol's OPRF** | the PRF in the clear |
+| `legendre_oprf`, `fp25519`, `ggm`, `softspoken`, `vole_plus`, `quicksilver` | The 2Hash Legendre OPRF (EUROCRYPT 2025), secure against a malicious server too: field arithmetic mod 2^255−19, OT extension with the KOS check, punctured PRFs, small-set VOLE, VOLE+, a Quicksilver proof | the authors' Python and C++, the PRF in the clear |
 | `pool` | Pool, an LWR OPRF (CCS 2025), semi-honest only | the PRF in the clear |
 | `ksf`, `envelope`, `opaque` | Argon2id stretching, RFC 9807 envelope, registration and login | tests |
+| `opaque_legendre` | The same protocol with the Legendre OPRF | tests |
 | `wire` | Byte encoding of every protocol message: type tag, length checks, no trailing bytes | tests |
 | `zeroize` | Wiping of secrets, and `Secret<N>` that wipes itself on drop | memory scans (see below) |
 | `ct` | Timing tests in the style of dudect (Welch's t-test): `rattle-run --release . -- ct [filter]` | |
 | `attacks` | Attacks that the tests expect to succeed (or, for A9, to fail here) | |
 
-`src/vectors_*.rs` were generated from the Rust reference crates named in
+`src/vectors_*.rt` were generated from the Rust reference crates named in
 the table. The generators are not part of this repository.
 
 ## The OPRF
@@ -98,16 +105,46 @@ client fetches its input labels by ML-KEM OT, evaluates, and outputs
   offline attack such a server already has. The test checks that count.
   What remains: the salt is public, so the work can be done before a
   compromise, and every failed probe is a failed login the user sees. A
-  construction secure against a malicious server (the 2Hash Legendre OPRF,
-  EUROCRYPT 2025) is being implemented as a second option.
+  construction secure against a malicious server is the second suite below.
 - **Post-quantum:** ML-KEM, AES-256 (128-bit against Grover), Keccak.
 - **Cost:** 815 kB request, 992 kB response (229 kB of it the circuit, the rest
   OT). Garbling 10 ms, evaluating 5 ms at -O3. This is the price of base OTs
   without OT extension; IKNP/KOS extension would cut the OT part to a few kB
   plus 128 base OTs.
 
-Neither construction is new research. Pool is from 2025; garbled-circuit
-OPRFs are folklore. What this port adds is a working post-quantum aPAKE that
+### 2Hash Legendre OPRF (`legendre_oprf`), the second protocol suite
+
+Bonte, Dinur, Faller and Huguenin-Dumittan, EUROCRYPT 2025
+([eprint 2024/450](https://eprint.iacr.org/2024/450)), with parameters from
+its section 5.2. `F_K(x) = H2(x, f(H1(x), K))`, where `f` is a sequence of
+Legendre symbols mod p = 2^255−19 and `H1` is a slow hash. The server proves
+with Quicksilver that it used the key it committed to, so it is **UC-secure
+against a malicious server as well as a malicious client**. The
+predicate-garbling attack has no counterpart, and no pre-OPRF stretching is
+needed.
+
+- Tests: the output equals the PRF in the clear. The deterministic pieces
+  match the authors' Python and C++. Six kinds of cheating server make the
+  client abort for both passwords alike. A client choosing its own `H1`
+  value gets only the PRF value. Breaking each check on purpose fails tests.
+- Deviation from the reference: the reference's OT extension (plain IKNP) is
+  semi-honest, and a client cheating there could recover the key. This one
+  adds the KOS consistency check.
+- Cost: nine messages, server first, 981,736 bytes in all (msgs 1–5,
+  975 kB, do not depend on the password). About 0.5 s for both parties at
+  -O3. The paper reports 748 KB and 185 ms; the difference is ML-KEM-768
+  base OTs against their Kyber-512, and a slower PRG.
+- Assumption: the Legendre PRF with a public prime. It is younger than
+  AES. Known 2026 attacks target extension fields and secret primes, not
+  this setting. It falls to an attacker with superposition access to the
+  function, which an OPRF server does not give.
+
+`opaque_legendre` runs registration and login on it, with the same envelope
+and AKE. The digests of OPRF messages 1–6 and 7–9 are bound into the AKE
+transcript.
+
+None of these constructions is new research. Pool and the Legendre OPRF
+are from 2025; garbled-circuit OPRFs are folklore. What this port adds is a working post-quantum aPAKE that
 is secure against malicious clients. The Rust crate did not have one.
 
 ## The protocol, and attack A9
@@ -120,7 +157,7 @@ without the password.** We confirmed this with a test against the crate's
 public API before removing it. Its `envelope::store` also stored the
 client's ML-KEM *secret* key as its "public key".
 
-Here (`opaque.rs`):
+Here (`opaque.rt`):
 
 - The client's ML-KEM key pair is derived from the randomized password and
   the envelope nonce, like RFC 9807's `DeriveDiffieHellmanKeyPair`. The record
@@ -165,7 +202,9 @@ for the protocol messages yet (the garbled circuit has one).
   inputs that differ only in secrets: `ct_eq`, HMAC, HKDF, AES, Argon2id's
   data-independent half, ML-KEM decapsulation (valid against rejected
   ciphertexts, fixed against random keys), key generation, garbling,
-  evaluation, and both OT roles. None exceeded dudect's |t| > 4.5. A
+  evaluation, both OT roles, and the Legendre OPRF (field operations, the
+Legendre symbol, OT extension, both parties' message functions). None
+exceeded dudect's |t| > 4.5. A
   decapsulation with an early-exit compare, kept as a control, is caught.
   The machine code of `ct_eq` and of the decapsulation compare has no branch
   on secret data.
@@ -190,7 +229,8 @@ proves no side-channel property.
 - `mldsa` and `mldsa::legacy` keys have the same sizes, so the bytes do not
   say which variant a key is. The protocol uses FIPS 204 only.
 - The garbled-circuit OPRF is secure against a malicious client, but not
-  against a malicious server (see above).
+  against a malicious server (see above). The Legendre suite is, at the cost
+  of nine OPRF messages and a younger assumption.
 
 ## License
 

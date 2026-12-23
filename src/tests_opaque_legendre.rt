@@ -1,0 +1,58 @@
+use crate::ksf::KsfParams;
+use crate::opaque::{self, Identities, ServerSetup};
+use crate::opaque_legendre::{self as ol, Client, LoginClient, Server};
+
+const KSF: KsfParams = KsfParams::insecure_for_testing();
+
+fn register(setup: &ServerSetup, id: &[u8], pw: &[u8]) -> Option<(opaque::RegistrationRecord, [u8; 64])> {
+    let mut c = Client::new(pw, KSF);
+    let (mut s, m1) = Server::start(setup, id);
+    let m2 = c.msg2(&m1)?;
+    let m3 = s.msg3(&m2)?;
+    let m4 = c.msg4(&m3)?;
+    let m5 = s.msg5(&m4)?;
+    let m6 = c.msg6(&m5)?;
+    let m7 = s.msg7(&m6);
+    let m8 = c.msg8(&m7)?;
+    let m9 = ol::RegistrationMsg9::from_bytes(&s.registration_msg9(setup, &m8)?.to_bytes())?;
+    c.registration_finish(&m9, Identities::default())
+}
+
+/// A login with KE1, KE2 and KE3 crossing as bytes. `tamper` may change KE2.
+fn login(setup: &ServerSetup, rec: &opaque::RegistrationRecord, id: &[u8], pw: &[u8], tamper: &dyn Fn(&mut ol::KE2)) -> Option<([u8; 64], [u8; 64], [u8; 64])> {
+    let mut c = LoginClient::new(pw, KSF);
+    let (mut s, m1) = Server::start(setup, id);
+    let m2 = c.msg2(&m1)?;
+    let m3 = s.msg3(&m2)?;
+    let m4 = c.msg4(&m3)?;
+    let m5 = s.msg5(&m4)?;
+    let ke1 = ol::KE1::from_bytes(&c.ke1(&m5)?.to_bytes())?;
+    let m7 = s.msg7_login(&ke1);
+    let m8 = c.msg8(&m7)?;
+    let (sst, ke2) = s.ke2(setup, rec, &m8, Identities::default())?;
+    let mut ke2 = ol::KE2::from_bytes(&ke2.to_bytes())?;
+    tamper(&mut ke2);
+    let (ke3, res) = c.finish(&ke2, Identities::default())?;
+    let server_key = opaque::login_finish_server(sst, &opaque::KE3::from_bytes(&ke3.to_bytes())?)?;
+    Some((res.session_key, server_key, res.export_key))
+}
+
+pub fn run(check: &mut dyn FnMut(&str, bool)) {
+    let setup = ServerSetup::generate();
+    let reg = register(&setup, b"carol", b"legendre password");
+    check("legendre opaque registration", reg.is_some());
+    let Some((rec, export)) = reg else { return };
+    let none = |_: &mut ol::KE2| {};
+    let ok = login(&setup, &rec, b"carol", b"legendre password", &none);
+    check("legendre opaque login agrees on a session key", matches!(ok, Some((c, s, _)) if c == s));
+    check("legendre opaque export key matches registration", matches!(ok, Some((_, _, e)) if e == export));
+    check("legendre opaque wrong password fails", login(&setup, &rec, b"carol", b"legendre passwore", &none).is_none());
+    check("legendre opaque tampered KE2 fails", login(&setup, &rec, b"carol", b"legendre password", &|k: &mut ol::KE2| k.auth.server_mac[3] ^= 1).is_none());
+    let fake = opaque::fake_record(&setup, b"nobody");
+    check("legendre opaque fake record login fails", login(&setup, &fake, b"nobody", b"guess", &none).is_none());
+    // A record made with the garbled-circuit OPRF does not open with this one.
+    let (st, req) = opaque::registration_start(b"legendre password", b"carol", KSF);
+    let resp = opaque::registration_respond(&setup, &req, b"carol").unwrap();
+    let (gc_rec, _) = opaque::registration_finish(st, &resp, Identities::default()).unwrap();
+    check("legendre opaque refuses a garbled-circuit record", login(&setup, &gc_rec, b"carol", b"legendre password", &none).is_none());
+}
